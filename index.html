@@ -22,8 +22,13 @@
           document.documentElement.setAttribute('data-theme', t);
         }
       } catch (e) {}
+      window.__warPwaPrompt = null;
+      window.addEventListener('beforeinstallprompt', function (e) {
+        e.preventDefault();
+        window.__warPwaPrompt = e;
+      });
     </script>
-    <script type="module" crossorigin src="/War-TCG-Test/assets/index-DrThw4Kj.js"></script>
+    <script type="module" crossorigin src="/War-TCG-Test/assets/index-CvfoiKFh.js"></script>
     <link rel="stylesheet" crossorigin href="/War-TCG-Test/assets/index-F9U4Ifsc.css">
   <link rel="manifest" href="/War-TCG-Test/manifest.webmanifest"></head>
   <body>
