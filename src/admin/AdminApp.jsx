@@ -1892,7 +1892,14 @@ export default function AdminApp() {
       )}
 
       {tab === 'shop' && (
-        <ProxyShopTab shop={shop} orders={proxyOrders} index={index} adminUid={user.uid} onSelectUid={inspectPlayer} />
+        <ProxyShopTab
+          shop={shop}
+          orders={proxyOrders}
+          players={players}
+          index={index}
+          adminUid={user.uid}
+          onSelectUid={inspectPlayer}
+        />
       )}
 
       {tab === 'prices' && <PriceOverridesTab cards={cards} index={index} reports={priceReports} adminUid={user.uid} />}

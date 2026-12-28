@@ -995,10 +995,57 @@ service cloud.firestore {
       allow update: if isAdmin() || validCatalogOrderDeduction();
     }
 
-    // proxyOrders/{orderId} → customer proxy requests (no upfront payment) sent to the admin shop panel.
+    // shopCoupons/{couponCode} → admin-managed discount codes with custom duration & usage limits.
+    // Buyers can `get` an exact code to validate it at checkout, but cannot `list` all codes.
+    match /shopCoupons/{couponCode} {
+      function validCouponRedemption() {
+        let prevUsed = ('usedCount' in resource.data) ? resource.data.usedCount : 0;
+        let maxUses = ('maxUses' in resource.data) ? resource.data.maxUses : 0;
+        return signedIn()
+          && notBanned()
+          && resource.data.active == true
+          && (!('expiresAt' in resource.data) || resource.data.expiresAt == null || resource.data.expiresAt > request.time)
+          && (maxUses == 0 || prevUsed < maxUses)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedCount', 'lastUsedAt'])
+          && request.resource.data.usedCount == prevUsed + 1
+          && request.resource.data.lastUsedAt == request.time;
+      }
+      allow get: if signedIn();
+      allow list, create, delete: if isAdmin();
+      allow update: if isAdmin() || validCouponRedemption();
+    }
+
+    // proxyOrders/{orderId} → customer proxy requests with upfront payment & optional coupon codes.
     match /proxyOrders/{orderId} {
       function shopPath() {
         return /databases/$(database)/documents/shop/proxy;
+      }
+      function validOrderPricingAndCoupon(d) {
+        let hasCoupon = d.couponCode is string && d.couponCode.size() > 0;
+        let couponPath = /databases/$(database)/documents/shopCoupons/$(d.couponCode);
+        return d.subtotalPrice is number
+          && d.subtotalPrice >= 0
+          && d.discountAmount is number
+          && d.discountAmount >= 0
+          && d.discountAmount <= d.subtotalPrice + 0.01
+          && d.couponCode is string
+          && d.couponCode.size() <= 24
+          && d.totalPrice is number
+          && d.totalPrice >= 0
+          && d.totalPrice >= d.subtotalPrice - d.discountAmount - 0.02
+          && d.totalPrice <= d.subtotalPrice - d.discountAmount + 0.02
+          && ((!hasCoupon && d.discountAmount == 0)
+            || (hasCoupon
+              && exists(couponPath)
+              && get(couponPath).data.active == true
+              && (!('expiresAt' in get(couponPath).data) || get(couponPath).data.expiresAt == null || get(couponPath).data.expiresAt > request.time)
+              && (!('maxUses' in get(couponPath).data) || get(couponPath).data.maxUses == 0 || get(couponPath).data.usedCount < get(couponPath).data.maxUses)
+              && (!('minOrder' in get(couponPath).data) || d.subtotalPrice >= get(couponPath).data.minOrder)
+              && getAfter(couponPath).data.usedCount == get(couponPath).data.usedCount + 1
+              && ((get(couponPath).data.type == 'fixed' && d.discountAmount <= get(couponPath).data.value + 0.01)
+                || (get(couponPath).data.type == 'percent' && d.discountAmount <= (d.subtotalPrice * get(couponPath).data.value / 100) + 0.02))))
+          && ((d.totalPrice > 0 && d.paymentStatus == 'unpaid' && d.paymentMethod == '')
+            || (d.totalPrice == 0 && d.paymentStatus == 'paid' && d.paymentMethod in ['', 'coupon']));
       }
       function validOrderCreate() {
         let d = request.resource.data;
@@ -1015,7 +1062,8 @@ service cloud.firestore {
           && d.keys().hasOnly([
             'uid', 'username', 'orderCode', 'items', 'totalCards', 'regularCards', 'foilCards',
             'sheets', 'regularSheets', 'foilSheets', 'pricePerSheet', 'foilFeePerSheet',
-            'totalPrice', 'note', 'status', 'paymentStatus', 'paymentMethod',
+            'subtotalPrice', 'couponCode', 'discountAmount', 'totalPrice',
+            'note', 'status', 'paymentStatus', 'paymentMethod',
             'materialsDeducted', 'materialsRestocked', 'adminNote', 'createdAt'
           ])
           && d.uid == request.auth.uid
@@ -1052,13 +1100,10 @@ service cloud.firestore {
           && shopAfter.foilBacks == prevBacks - d.foilSheets
           && d.pricePerSheet == shopBefore.pricePerSheet
           && d.foilFeePerSheet == expectedFoilFee
-          && d.totalPrice is number
-          && d.totalPrice >= 0
+          && validOrderPricingAndCoupon(d)
           && d.note is string
           && d.note.size() <= 300
           && d.status == 'pending'
-          && d.paymentStatus == 'unpaid'
-          && d.paymentMethod == ''
           && d.materialsDeducted == true
           && d.materialsRestocked == false
           && d.adminNote == ''
@@ -1070,7 +1115,8 @@ service cloud.firestore {
           && notBanned()
           && d.keys().hasOnly([
             'uid', 'username', 'orderCode', 'orderType', 'items', 'totalCards', 'sheets',
-            'pricePerSheet', 'totalPrice', 'note', 'status', 'paymentStatus', 'paymentMethod',
+            'pricePerSheet', 'subtotalPrice', 'couponCode', 'discountAmount', 'totalPrice',
+            'note', 'status', 'paymentStatus', 'paymentMethod',
             'materialsDeducted', 'catalogDeducted', 'materialsRestocked', 'adminNote', 'createdAt'
           ])
           && d.uid == request.auth.uid
@@ -1087,18 +1133,20 @@ service cloud.firestore {
           && d.totalCards <= 500
           && d.sheets == 0
           && d.pricePerSheet == 0
-          && d.totalPrice is number
-          && d.totalPrice >= 0
+          && validOrderPricingAndCoupon(d)
           && d.note is string
           && d.note.size() <= 300
           && d.status == 'pending'
-          && d.paymentStatus == 'unpaid'
-          && d.paymentMethod == ''
           && d.materialsDeducted == false
           && d.catalogDeducted == true
           && d.materialsRestocked == false
           && d.adminNote == ''
           && d.createdAt == request.time;
+      }
+      function isCashTrusted() {
+        return exists(shopPath())
+          && 'cashTrustedUids' in get(shopPath()).data
+          && request.auth.uid in get(shopPath()).data.cashTrustedUids;
       }
       function validCustomerPaymentSent() {
         return signedIn()
@@ -1107,7 +1155,8 @@ service cloud.firestore {
           && (!('paymentStatus' in resource.data) || resource.data.paymentStatus != 'paid')
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paymentStatus', 'paymentMethod', 'paymentSentAt'])
           && request.resource.data.paymentStatus == 'sent'
-          && request.resource.data.paymentMethod in ['venmo', 'cashapp', 'paypal']
+          && (request.resource.data.paymentMethod in ['venmo', 'cashapp', 'paypal']
+            || (request.resource.data.paymentMethod == 'cash' && isCashTrusted()))
           && request.resource.data.paymentSentAt == request.time;
       }
       allow read: if signedIn() && (isAdmin() || resource.data.uid == request.auth.uid);

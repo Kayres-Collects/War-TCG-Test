@@ -1,8 +1,10 @@
 import {
+  Timestamp,
   addDoc,
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   onSnapshot,
   orderBy,
@@ -29,7 +31,8 @@ export const DEFAULT_SHOP_SETTINGS = {
   ordersClosed: false,
   venmoHandle: '',
   cashAppHandle: '',
-  paypalHandle: ''
+  paypalHandle: '',
+  cashTrustedUids: []
 };
 
 export const PAYMENT_STATUS = {
@@ -41,7 +44,9 @@ export const PAYMENT_STATUS = {
 export const PAYMENT_METHOD_LABELS = {
   venmo: 'Venmo',
   cashapp: 'Cash App',
-  paypal: 'PayPal'
+  paypal: 'PayPal',
+  cash: 'Cash',
+  coupon: 'Coupon'
 };
 
 export const INK_LEVELS = [
@@ -61,6 +66,168 @@ export const ORDER_STATUS = {
 export const shopDocRef = () => doc(db, 'shop', 'proxy');
 export const proxyOrdersRef = () => collection(db, 'proxyOrders');
 export const shopProxiesRef = () => collection(db, 'shopProxies');
+export const shopCouponsRef = () => collection(db, 'shopCoupons');
+export const shopCouponDocRef = (code) => doc(db, 'shopCoupons', normalizeCouponCode(code));
+
+export function normalizeCouponCode(raw) {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '')
+    .slice(0, 24);
+}
+
+export function normalizeCoupon(id, raw) {
+  const code = normalizeCouponCode(raw?.code || id);
+  const type = raw?.type === 'fixed' ? 'fixed' : 'percent';
+  const rawVal = Number(raw?.value) || 0;
+  const value = type === 'percent' ? Math.max(0, Math.min(100, Number(rawVal.toFixed(2)))) : Math.max(0, Number(rawVal.toFixed(2)));
+  const maxUses = Math.max(0, Math.floor(Number(raw?.maxUses) || 0));
+  const usedCount = Math.max(0, Math.floor(Number(raw?.usedCount) || 0));
+  const minOrder = Math.max(0, Number((Number(raw?.minOrder) || 0).toFixed(2)));
+  const expiresMs = raw?.expiresAt ? tsToMs(raw.expiresAt) : 0;
+  return {
+    id: code,
+    code,
+    type,
+    value,
+    active: raw?.active !== false,
+    expiresAt: raw?.expiresAt ?? null,
+    expiresMs,
+    maxUses,
+    usedCount,
+    minOrder,
+    note: String(raw?.note || '').slice(0, 120),
+    createdMs: tsToMs(raw?.createdAt)
+  };
+}
+
+export function computeCouponDiscount(coupon, subtotal, nowMs = Date.now()) {
+  const cleanSub = Math.max(0, Number((Number(subtotal) || 0).toFixed(2)));
+  if (!coupon || !coupon.code) {
+    return { valid: false, reason: 'Coupon not found.', discountAmount: 0, finalTotal: cleanSub };
+  }
+  if (!coupon.active) {
+    return { valid: false, reason: 'This coupon is currently paused.', discountAmount: 0, finalTotal: cleanSub };
+  }
+  if (coupon.expiresMs > 0 && nowMs >= coupon.expiresMs) {
+    return { valid: false, reason: 'This coupon has expired.', discountAmount: 0, finalTotal: cleanSub };
+  }
+  if (coupon.maxUses > 0 && coupon.usedCount >= coupon.maxUses) {
+    return { valid: false, reason: 'This coupon has reached its usage limit.', discountAmount: 0, finalTotal: cleanSub };
+  }
+  if (coupon.minOrder > 0 && cleanSub < coupon.minOrder) {
+    return {
+      valid: false,
+      reason: `Minimum order of ${formatMoney(coupon.minOrder)} required for this coupon.`,
+      discountAmount: 0,
+      finalTotal: cleanSub
+    };
+  }
+  const rawDiscount = coupon.type === 'percent' ? (cleanSub * coupon.value) / 100 : coupon.value;
+  const discountAmount = Number(Math.min(cleanSub, Math.max(0, rawDiscount)).toFixed(2));
+  const finalTotal = Number(Math.max(0, cleanSub - discountAmount).toFixed(2));
+  return { valid: true, reason: '', discountAmount, finalTotal };
+}
+
+export async function lookupShopCoupon(rawCode) {
+  const code = normalizeCouponCode(rawCode);
+  if (code.length < 3) return null;
+  const snap = await getDoc(shopCouponDocRef(code));
+  if (!snap.exists()) return null;
+  return normalizeCoupon(snap.id, snap.data());
+}
+
+export function subscribeShopCoupons(onData) {
+  return onSnapshot(
+    query(shopCouponsRef(), orderBy('createdAt', 'desc')),
+    (snap) => onData(snap.docs.map((d) => normalizeCoupon(d.id, d.data()))),
+    () => onData([])
+  );
+}
+
+export async function adminSaveShopCoupon({
+  code,
+  type = 'percent',
+  value = 0,
+  active = true,
+  expiresAtDate = null,
+  maxUses = 0,
+  minOrder = 0,
+  note = '',
+  adminUid
+}) {
+  const cleanCode = normalizeCouponCode(code);
+  if (cleanCode.length < 3) throw new Error('Coupon code must be at least 3 letters/numbers.');
+  const cleanType = type === 'fixed' ? 'fixed' : 'percent';
+  const numVal = Number(value);
+  if (!Number.isFinite(numVal) || numVal <= 0) throw new Error('Enter a discount amount greater than 0.');
+  if (cleanType === 'percent' && numVal > 100) throw new Error('Percent discount cannot exceed 100%.');
+  const cleanVal = Number(numVal.toFixed(2));
+  const cleanMaxUses = Math.max(0, Math.floor(Number(maxUses) || 0));
+  const cleanMinOrder = Math.max(0, Number((Number(minOrder) || 0).toFixed(2)));
+  const expiresAt =
+    expiresAtDate instanceof Date && !Number.isNaN(expiresAtDate.getTime())
+      ? Timestamp.fromDate(expiresAtDate)
+      : null;
+
+  const ref = shopCouponDocRef(cleanCode);
+  const existing = await getDoc(ref);
+  const payload = {
+    code: cleanCode,
+    type: cleanType,
+    value: cleanVal,
+    active: Boolean(active),
+    expiresAt,
+    maxUses: cleanMaxUses,
+    minOrder: cleanMinOrder,
+    note: String(note || '').trim().slice(0, 120),
+    updatedAt: serverTimestamp(),
+    updatedBy: adminUid || ''
+  };
+  if (!existing.exists()) {
+    payload.usedCount = 0;
+    payload.createdAt = serverTimestamp();
+    payload.createdBy = adminUid || '';
+  }
+
+  const batch = writeBatch(db);
+  batch.set(ref, payload, { merge: true });
+  batch.set(doc(collection(db, 'adminLogs')), {
+    adminUid: adminUid || '',
+    action: 'shop_coupon',
+    targetUid: null,
+    targetName: cleanCode,
+    detail: `${existing.exists() ? 'Updated' : 'Created'} coupon ${cleanCode} (${cleanType === 'percent' ? `${cleanVal}% off` : `${formatMoney(cleanVal)} off`}${expiresAt ? `, expires ${expiresAtDate.toLocaleString()}` : ', no expiry'})`,
+    at: serverTimestamp()
+  });
+  await batch.commit();
+  return cleanCode;
+}
+
+export async function adminToggleShopCoupon(code, active, adminUid) {
+  const cleanCode = normalizeCouponCode(code);
+  await updateDoc(shopCouponDocRef(cleanCode), {
+    active: Boolean(active),
+    updatedAt: serverTimestamp(),
+    updatedBy: adminUid || ''
+  });
+}
+
+export async function adminDeleteShopCoupon(code, adminUid) {
+  const cleanCode = normalizeCouponCode(code);
+  const batch = writeBatch(db);
+  batch.delete(shopCouponDocRef(cleanCode));
+  batch.set(doc(collection(db, 'adminLogs')), {
+    adminUid: adminUid || '',
+    action: 'shop_coupon',
+    targetUid: null,
+    targetName: cleanCode,
+    detail: `Deleted coupon ${cleanCode}`,
+    at: serverTimestamp()
+  });
+  await batch.commit();
+}
 
 function cleanHandle(raw, stripPrefixRe) {
   return String(raw || '')
@@ -148,6 +315,9 @@ export function normalizeShopSettings(raw) {
   const venmoHandle = cleanHandle(raw?.venmoHandle, /^(?:https?:\/\/(?:www\.)?venmo\.com\/(?:u\/)?|@+)/i);
   const cashAppHandle = cleanHandle(raw?.cashAppHandle, /^(?:https?:\/\/(?:www\.)?cash\.app\/\$?|\$+)/i);
   const paypalHandle = cleanHandle(raw?.paypalHandle, /^(?:https?:\/\/(?:www\.)?paypal\.me\/|@+)/i);
+  const cashTrustedUids = Array.isArray(raw?.cashTrustedUids)
+    ? Array.from(new Set(raw.cashTrustedUids.map((u) => String(u || '').trim()).filter(Boolean)))
+    : [];
   return {
     paper,
     pouches,
@@ -159,7 +329,8 @@ export function normalizeShopSettings(raw) {
     ordersClosed,
     venmoHandle,
     cashAppHandle,
-    paypalHandle
+    paypalHandle,
+    cashTrustedUids
   };
 }
 
@@ -451,7 +622,7 @@ export function formatOrderListTxt(order) {
 }
 
 // Atomically validate stock, decrement paper, pouches (regular), & foilSheets (foil), and create the proxy order + custom image docs.
-export async function submitProxyOrder({ uid, username, items, note = '' }) {
+export async function submitProxyOrder({ uid, username, items, note = '', couponCode = '' }) {
   if (!uid) throw new Error('Sign in to place a proxy order.');
   if (!items?.length) throw new Error('Add at least one card to your order.');
 
@@ -481,10 +652,14 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
 
   const orderRef = doc(proxyOrdersRef());
   const orderCode = makeOrderCode();
+  const cleanCouponCode = normalizeCouponCode(couponCode);
 
-  // 1. Atomically check live stock, deduct paper, pouches (regular), & foilSheets/foilBacks (foil), and write the order doc.
+  // 1. Atomically check live stock (+ optional coupon), deduct materials, and write the order doc.
   const summary = await runTransaction(db, async (tx) => {
     const shopSnap = await tx.get(shopDocRef());
+    const couponRef = cleanCouponCode ? shopCouponDocRef(cleanCouponCode) : null;
+    const couponSnap = couponRef ? await tx.get(couponRef) : null;
+
     const settings = normalizeShopSettings(shopSnap.exists() ? shopSnap.data() : DEFAULT_SHOP_SETTINGS);
     if (settings.ordersClosed) {
       throw new Error('Not taking proxy orders at this time. Please check back later!');
@@ -511,6 +686,29 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
       );
     }
 
+    const subtotalPrice = calc.totalPrice;
+    let appliedCode = '';
+    let discountAmount = 0;
+    let finalTotal = subtotalPrice;
+
+    if (couponRef) {
+      if (!couponSnap?.exists()) throw new Error(`Coupon "${cleanCouponCode}" was not found.`);
+      const coupon = normalizeCoupon(couponSnap.id, couponSnap.data());
+      const check = computeCouponDiscount(coupon, subtotalPrice);
+      if (!check.valid) throw new Error(check.reason || 'Coupon is not valid for this order.');
+      appliedCode = coupon.code;
+      discountAmount = check.discountAmount;
+      finalTotal = check.finalTotal;
+      tx.update(couponRef, {
+        usedCount: coupon.usedCount + 1,
+        lastUsedAt: serverTimestamp()
+      });
+    }
+
+    const isFree = finalTotal <= 0;
+    const paymentStatus = isFree ? 'paid' : 'unpaid';
+    const paymentMethod = isFree && appliedCode ? 'coupon' : '';
+
     tx.update(shopDocRef(), {
       paper: settings.paper - calc.sheets,
       pouches: settings.pouches - calc.regularSheets,
@@ -533,11 +731,14 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
       foilSheets: calc.foilSheets,
       pricePerSheet: settings.pricePerSheet,
       foilFeePerSheet: settings.foilFeePerSheet,
-      totalPrice: calc.totalPrice,
+      subtotalPrice,
+      couponCode: appliedCode,
+      discountAmount,
+      totalPrice: finalTotal,
       note: String(note || '').trim().slice(0, 300),
       status: 'pending',
-      paymentStatus: 'unpaid',
-      paymentMethod: '',
+      paymentStatus,
+      paymentMethod,
       materialsDeducted: true,
       materialsRestocked: false,
       adminNote: '',
@@ -552,8 +753,12 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
       foilSheets: calc.foilSheets,
       totalCards: calc.totalCards,
       foilCards: calc.foilCards,
-      totalPrice: calc.totalPrice,
-      paymentStatus: 'unpaid'
+      subtotalPrice,
+      couponCode: appliedCode,
+      discountAmount,
+      totalPrice: finalTotal,
+      paymentStatus,
+      paymentMethod
     };
   });
 
@@ -577,12 +782,35 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
 }
 
 export async function markOrderPaymentSent(orderId, method) {
-  const cleanMethod = ['venmo', 'cashapp', 'paypal'].includes(method) ? method : 'venmo';
+  const cleanMethod = ['venmo', 'cashapp', 'paypal', 'cash'].includes(method) ? method : 'venmo';
   await updateDoc(doc(db, 'proxyOrders', orderId), {
     paymentStatus: 'sent',
     paymentMethod: cleanMethod,
     paymentSentAt: serverTimestamp()
   });
+}
+
+export async function adminSetCashTrustedUids(uids, adminUid) {
+  const cleanUids = Array.from(
+    new Set((Array.isArray(uids) ? uids : []).map((u) => String(u || '').trim()).filter(Boolean))
+  ).slice(0, 200);
+  const batch = writeBatch(db);
+  batch.set(
+    shopDocRef(),
+    {
+      cashTrustedUids: cleanUids,
+      updatedAt: serverTimestamp(),
+      updatedBy: adminUid || ''
+    },
+    { merge: true }
+  );
+  batch.set(doc(collection(db, 'adminLogs')), {
+    action: 'shop_cash_trusted',
+    adminUid: adminUid || '',
+    details: `${cleanUids.length} cash-trusted ${cleanUids.length === 1 ? 'account' : 'accounts'}`,
+    createdAt: serverTimestamp()
+  });
+  await batch.commit();
 }
 
 export async function adminSaveShopSettings({
@@ -599,7 +827,7 @@ export async function adminSaveShopSettings({
   paypalHandle = '',
   adminUid
 }) {
-  const clean = normalizeShopSettings({
+  const { cashTrustedUids: _omitTrusted, ...clean } = normalizeShopSettings({
     paper,
     pouches,
     foilSheets,
@@ -735,13 +963,14 @@ export async function adminUpdateProxyOrder({
 }
 
 // Atomically validate per-proxy stock & acceptingOrders flag, decrement each proxy's quantity, and create a catalog proxy order.
-export async function submitCatalogProxyOrder({ uid, username, items, note = '' }) {
+export async function submitCatalogProxyOrder({ uid, username, items, note = '', couponCode = '' }) {
   if (!uid) throw new Error('Sign in to place a proxy order.');
   if (!items?.length) throw new Error('Add at least one custom proxy to your order.');
   if (items.length > 50) throw new Error('Orders can have at most 50 different custom proxies at a time.');
 
   const orderRef = doc(proxyOrdersRef());
   const orderCode = makeOrderCode();
+  const cleanCouponCode = normalizeCouponCode(couponCode);
 
   return runTransaction(db, async (tx) => {
     const snaps = [];
@@ -750,10 +979,12 @@ export async function submitCatalogProxyOrder({ uid, username, items, note = '' 
       const snap = await tx.get(ref);
       snaps.push({ it, ref, snap });
     }
+    const couponRef = cleanCouponCode ? shopCouponDocRef(cleanCouponCode) : null;
+    const couponSnap = couponRef ? await tx.get(couponRef) : null;
 
     const cleanItems = [];
     let totalCards = 0;
-    let totalPrice = 0;
+    let subtotalPrice = 0;
 
     for (let i = 0; i < snaps.length; i++) {
       const { it, ref, snap } = snaps[i];
@@ -790,11 +1021,33 @@ export async function submitCatalogProxyOrder({ uid, username, items, note = '' 
         qty
       });
       totalCards += qty;
-      totalPrice += unitPrice * qty;
+      subtotalPrice += unitPrice * qty;
     }
 
-    totalPrice = Number(totalPrice.toFixed(2));
+    subtotalPrice = Number(subtotalPrice.toFixed(2));
     if (totalCards > 500) throw new Error('Orders are limited to 500 cards at a time.');
+
+    let appliedCode = '';
+    let discountAmount = 0;
+    let totalPrice = subtotalPrice;
+
+    if (couponRef) {
+      if (!couponSnap?.exists()) throw new Error(`Coupon "${cleanCouponCode}" was not found.`);
+      const coupon = normalizeCoupon(couponSnap.id, couponSnap.data());
+      const check = computeCouponDiscount(coupon, subtotalPrice);
+      if (!check.valid) throw new Error(check.reason || 'Coupon is not valid for this order.');
+      appliedCode = coupon.code;
+      discountAmount = check.discountAmount;
+      totalPrice = check.finalTotal;
+      tx.update(couponRef, {
+        usedCount: coupon.usedCount + 1,
+        lastUsedAt: serverTimestamp()
+      });
+    }
+
+    const isFree = totalPrice <= 0;
+    const paymentStatus = isFree ? 'paid' : 'unpaid';
+    const paymentMethod = isFree && appliedCode ? 'coupon' : '';
 
     tx.set(orderRef, {
       uid,
@@ -805,11 +1058,14 @@ export async function submitCatalogProxyOrder({ uid, username, items, note = '' 
       totalCards,
       sheets: 0,
       pricePerSheet: 0,
+      subtotalPrice,
+      couponCode: appliedCode,
+      discountAmount,
       totalPrice,
       note: String(note || '').trim().slice(0, 300),
       status: 'pending',
-      paymentStatus: 'unpaid',
-      paymentMethod: '',
+      paymentStatus,
+      paymentMethod,
       materialsDeducted: false,
       catalogDeducted: true,
       materialsRestocked: false,
@@ -823,8 +1079,12 @@ export async function submitCatalogProxyOrder({ uid, username, items, note = '' 
       orderType: 'catalog',
       sheets: 0,
       totalCards,
+      subtotalPrice,
+      couponCode: appliedCode,
+      discountAmount,
       totalPrice,
-      paymentStatus: 'unpaid'
+      paymentStatus,
+      paymentMethod
     };
   });
 }

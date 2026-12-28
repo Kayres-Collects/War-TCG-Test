@@ -2,6 +2,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Banknote,
   Check,
   CheckCircle2,
   ClipboardList,
@@ -19,6 +20,7 @@ import {
   Search,
   Sparkles,
   Store,
+  Tag,
   Trash2,
   X
 } from 'lucide-react';
@@ -43,8 +45,11 @@ import {
   buildPaymentLinks,
   calculateOrderBreakdown,
   compressProxyImage,
+  computeCouponDiscount,
   formatMoney,
+  lookupShopCoupon,
   markOrderPaymentSent,
+  normalizeCouponCode,
   parseProxyList,
   sheetsForCards,
   submitCatalogProxyOrder,
@@ -64,9 +69,19 @@ const PAY_BTN_STYLE = {
   paypal: 'bg-[#0070BA] hover:bg-[#005EA6] text-white ring-indigo-300/35'
 };
 
-function OrderPaymentPanel({ orderId, orderCode, amount, paymentStatus = 'unpaid', paymentMethod = '', shop, compact = false, onMarkedSent }) {
+function OrderPaymentPanel({
+  orderId,
+  orderCode,
+  amount,
+  paymentStatus = 'unpaid',
+  paymentMethod = '',
+  shop,
+  canPayCash = false,
+  compact = false,
+  onMarkedSent
+}) {
   const links = useMemo(() => buildPaymentLinks(shop, { amount, orderCode }), [shop, amount, orderCode]);
-  const [selectedMethod, setSelectedMethod] = useState(paymentMethod || links[0]?.id || 'venmo');
+  const [selectedMethod, setSelectedMethod] = useState(paymentMethod || links[0]?.id || (canPayCash ? 'cash' : 'venmo'));
   const [copiedCode, setCopiedCode] = useState(false);
   const [qrMethodId, setQrMethodId] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -86,6 +101,7 @@ function OrderPaymentPanel({ orderId, orderCode, amount, paymentStatus = 'unpaid
 
   const activeMethod = links.some((l) => l.id === selectedMethod) ? selectedMethod : links[0]?.id || 'venmo';
   const qrLink = qrMethodId ? links.find((l) => l.id === qrMethodId) : null;
+  const isCashSelected = paymentStatus === 'sent' && paymentMethod === 'cash';
 
   const copyCode = async () => {
     if (!orderCode) return;
@@ -98,13 +114,14 @@ function OrderPaymentPanel({ orderId, orderCode, amount, paymentStatus = 'unpaid
     }
   };
 
-  const confirmPaid = async () => {
+  const confirmMethod = async (method) => {
     if (!orderId || busy) return;
     setBusy(true);
     setErr('');
     try {
-      await markOrderPaymentSent(orderId, activeMethod);
-      onMarkedSent?.(activeMethod);
+      await markOrderPaymentSent(orderId, method);
+      setSelectedMethod(method);
+      onMarkedSent?.(method);
     } catch (e) {
       setErr(e?.message || 'Could not update payment status.');
     } finally {
@@ -112,13 +129,23 @@ function OrderPaymentPanel({ orderId, orderCode, amount, paymentStatus = 'unpaid
     }
   };
 
+  const confirmPaid = () => confirmMethod(activeMethod);
+
   return (
     <div className={`space-y-3 rounded-2xl bg-ink-900/95 text-left ring-1 ring-amber-400/30 ${compact ? 'p-3' : 'p-4'}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
-          <CreditCard className="h-4 w-4 text-amber-300" />
-          <span className="text-xs font-black uppercase tracking-wider text-amber-200">
-            {paymentStatus === 'sent' ? 'Payment Sent · Awaiting Verification' : `Pay ${formatMoney(amount)} to Confirm`}
+          {isCashSelected ? (
+            <Banknote className="h-4 w-4 text-emerald-300" />
+          ) : (
+            <CreditCard className="h-4 w-4 text-amber-300" />
+          )}
+          <span className={`text-xs font-black uppercase tracking-wider ${isCashSelected ? 'text-emerald-200' : 'text-amber-200'}`}>
+            {isCashSelected
+              ? 'Cash Selected · Pay in Person'
+              : paymentStatus === 'sent'
+                ? 'Payment Sent · Awaiting Verification'
+                : `Pay ${formatMoney(amount)} to Confirm`}
           </span>
         </div>
         {orderCode && (
@@ -134,7 +161,12 @@ function OrderPaymentPanel({ orderId, orderCode, amount, paymentStatus = 'unpaid
       </div>
 
       <p className="text-[11px] leading-relaxed text-zinc-400">
-        {paymentStatus === 'sent' ? (
+        {isCashSelected ? (
+          <>
+            Paying <b className="text-emerald-300">Cash ({formatMoney(amount)})</b> in person at pickup. Mention code{' '}
+            <b className="font-mono text-white">{orderCode}</b> when you pick up your proxies.
+          </>
+        ) : paymentStatus === 'sent' ? (
           <>
             Marked as paid via <b className="text-white">{PAYMENT_METHOD_LABELS[paymentMethod] || paymentMethod || 'payment app'}</b>.
             Once we match <b className="font-mono text-white">{orderCode}</b> and <b className="text-emerald-300">{formatMoney(amount)}</b> in our transaction history, printing begins!
@@ -142,19 +174,20 @@ function OrderPaymentPanel({ orderId, orderCode, amount, paymentStatus = 'unpaid
         ) : (
           <>
             Send <b className="text-emerald-300">{formatMoney(amount)}</b> using one of the apps below and include{' '}
-            <b className="font-mono text-white">{orderCode}</b> in the payment note so we can verify &amp; start printing.
+            <b className="font-mono text-white">{orderCode}</b> in the payment note
+            {canPayCash ? ', or choose Pay Cash in person.' : ' so we can verify & start printing.'}
           </>
         )}
       </p>
 
-      {links.length === 0 ? (
+      {links.length === 0 && !canPayCash ? (
         <p className="rounded-xl bg-ink-850 px-3 py-2 text-[11px] text-zinc-400 ring-1 ring-white/10">
           Payment handles haven’t been configured by the shop yet. Check back or message the shop with order code{' '}
           <span className="font-mono font-bold text-white">{orderCode}</span>.
         </p>
       ) : (
         <>
-          <div className="grid gap-2 sm:grid-cols-3">
+          <div className={`grid gap-2 ${links.length + (canPayCash ? 1 : 0) >= 4 ? 'sm:grid-cols-2' : 'sm:grid-cols-3'}`}>
             {links.map((link) => (
               <div key={link.id} className="flex items-stretch gap-1">
                 <a
@@ -184,6 +217,21 @@ function OrderPaymentPanel({ orderId, orderCode, amount, paymentStatus = 'unpaid
                 </button>
               </div>
             ))}
+            {canPayCash && (
+              <button
+                type="button"
+                disabled={busy || isCashSelected}
+                onClick={() => confirmMethod('cash')}
+                className={`flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-black ring-1 transition active:scale-95 disabled:opacity-60 ${
+                  isCashSelected
+                    ? 'bg-emerald-500/25 text-emerald-200 ring-emerald-400/50'
+                    : 'bg-emerald-600 text-white ring-emerald-300/35 hover:bg-emerald-500'
+                }`}
+              >
+                <Banknote className="h-4 w-4" />
+                <span>{isCashSelected ? 'Cash Selected' : 'Pay Cash (In Person)'}</span>
+              </button>
+            )}
           </div>
 
           {qrLink && (
@@ -196,7 +244,7 @@ function OrderPaymentPanel({ orderId, orderCode, amount, paymentStatus = 'unpaid
             </div>
           )}
 
-          {paymentStatus !== 'sent' && (
+          {paymentStatus !== 'sent' && links.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/5 pt-2.5">
               {links.length > 1 ? (
                 <div className="flex items-center gap-1">
@@ -238,6 +286,116 @@ function OrderPaymentPanel({ orderId, orderCode, amount, paymentStatus = 'unpaid
   );
 }
 
+function CouponField({ subtotal, applied, onApply, onClear, disabled = false }) {
+  const [input, setInput] = useState('');
+  const [checking, setChecking] = useState(false);
+  const [err, setErr] = useState('');
+
+  const liveCalc = useMemo(() => (applied ? computeCouponDiscount(applied, subtotal) : null), [applied, subtotal]);
+
+  const handleApply = async () => {
+    const code = normalizeCouponCode(input);
+    if (code.length < 3) {
+      setErr('Enter a valid coupon code.');
+      return;
+    }
+    setChecking(true);
+    setErr('');
+    try {
+      const coupon = await lookupShopCoupon(code);
+      if (!coupon) {
+        setErr(`Coupon "${code}" not found.`);
+        return;
+      }
+      const check = computeCouponDiscount(coupon, subtotal);
+      if (!check.valid) {
+        setErr(check.reason || 'Coupon cannot be applied.');
+        return;
+      }
+      onApply(coupon);
+      setInput('');
+    } catch (e) {
+      setErr(e?.message || 'Could not verify coupon code.');
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  if (applied) {
+    return (
+      <div className="space-y-1">
+        <div
+          className={`flex items-center justify-between gap-2 rounded-2xl px-3 py-2 text-xs ring-1 ${
+            liveCalc?.valid
+              ? 'bg-fuchsia-500/15 text-fuchsia-200 ring-fuchsia-400/35'
+              : 'bg-amber-400/15 text-amber-200 ring-amber-400/35'
+          }`}
+        >
+          <span className="flex min-w-0 items-center gap-1.5 font-bold">
+            <Tag className="h-3.5 w-3.5 shrink-0" />
+            <span className="font-mono font-black">{applied.code}</span>
+            <span className="truncate text-[11px] opacity-90">
+              {liveCalc?.valid
+                ? applied.type === 'percent'
+                  ? `(${applied.value}% off · -${formatMoney(liveCalc.discountAmount)})`
+                  : `(-${formatMoney(liveCalc.discountAmount)})`
+                : `(${liveCalc?.reason || 'Not applicable'})`}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              onClear();
+              setErr('');
+            }}
+            aria-label="Remove coupon"
+            className="grid h-6 w-6 shrink-0 place-items-center rounded-lg hover:bg-white/10"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-stretch gap-1.5">
+        <div className="relative flex-1">
+          <Tag className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+          <input
+            type="text"
+            maxLength={24}
+            disabled={disabled || checking}
+            value={input}
+            onChange={(e) => {
+              setInput(normalizeCouponCode(e.target.value));
+              if (err) setErr('');
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleApply();
+              }
+            }}
+            placeholder="Coupon code (optional)"
+            className="w-full rounded-2xl bg-ink-800/90 py-2 pl-9 pr-3 font-mono text-xs font-bold uppercase tracking-wider text-white ring-1 ring-white/10 placeholder:font-sans placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-fuchsia-400/70 disabled:opacity-40"
+          />
+        </div>
+        <button
+          type="button"
+          disabled={disabled || checking || input.trim().length < 3}
+          onClick={handleApply}
+          className="rounded-2xl bg-ink-800 px-3.5 text-xs font-black text-fuchsia-200 ring-1 ring-fuchsia-400/35 hover:bg-fuchsia-500/20 active:scale-95 disabled:opacity-40"
+        >
+          {checking ? '…' : 'Apply'}
+        </button>
+      </div>
+      {err && <p className="text-[11px] font-bold text-blood-300">{err}</p>}
+    </div>
+  );
+}
+
 // Structured as a dedicated multi-section storefront so future shop categories
 // (e.g. sleeves, singles, playmats, merch) can plug straight into SHOP_SECTIONS.
 export default function ShopScreen({ onBack }) {
@@ -252,6 +410,7 @@ export default function ShopScreen({ onBack }) {
   const [shopLoaded, setShopLoaded] = useState(false);
   const [shopProxies, setShopProxies] = useState([]);
   const [myOrders, setMyOrders] = useState([]);
+  const canPayCash = Boolean(user?.uid && shop.cashTrustedUids?.includes(user.uid));
 
   // Curated Shop Custom Proxies cart & lightbox state
   const [catalogCart, setCatalogCart] = useState([]); // [{ proxyId, qty }]
@@ -320,11 +479,20 @@ export default function ShopScreen({ onBack }) {
       .filter(Boolean);
   }, [catalogCart, shopProxyMap]);
 
+  const [catalogCoupon, setCatalogCoupon] = useState(null);
+  const [appliedCoupon, setAppliedCoupon] = useState(null);
+
   const catalogTotalCards = useMemo(() => resolvedCatalogCart.reduce((s, it) => s + it.qty, 0), [resolvedCatalogCart]);
-  const catalogTotalPrice = useMemo(
+  const catalogSubtotalPrice = useMemo(
     () => Number(resolvedCatalogCart.reduce((s, it) => s + it.unitPrice * it.qty, 0).toFixed(2)),
     [resolvedCatalogCart]
   );
+  const catalogCouponCalc = useMemo(
+    () => (catalogCoupon ? computeCouponDiscount(catalogCoupon, catalogSubtotalPrice) : null),
+    [catalogCoupon, catalogSubtotalPrice]
+  );
+  const catalogDiscount = catalogCouponCalc?.valid ? catalogCouponCalc.discountAmount : 0;
+  const catalogTotalPrice = catalogCouponCalc?.valid ? catalogCouponCalc.finalTotal : catalogSubtotalPrice;
   const catalogHasIssue = useMemo(
     () => resolvedCatalogCart.some((it) => it.unavailable || it.overStock),
     [resolvedCatalogCart]
@@ -350,10 +518,16 @@ export default function ShopScreen({ onBack }) {
     regularSheets,
     foilSheets,
     sheets: sheetsNeeded,
-    totalPrice,
+    totalPrice: subtotalPrice,
     emptyRegularSlots,
     emptyFoilSlots
   } = breakdown;
+  const couponCalc = useMemo(
+    () => (appliedCoupon ? computeCouponDiscount(appliedCoupon, subtotalPrice) : null),
+    [appliedCoupon, subtotalPrice]
+  );
+  const discountAmount = couponCalc?.valid ? couponCalc.discountAmount : 0;
+  const totalPrice = couponCalc?.valid ? couponCalc.finalTotal : subtotalPrice;
 
   const ordersClosed = shopLoaded && Boolean(shop.ordersClosed);
   const outOfStock = shopLoaded && availableSheets <= 0 && availableFoilSheets <= 0;
@@ -529,11 +703,13 @@ export default function ShopScreen({ onBack }) {
         uid: user.uid,
         username: profile?.username || 'Player',
         items: cart,
-        note
+        note,
+        couponCode: couponCalc?.valid && appliedCoupon ? appliedCoupon.code : ''
       });
       setPlacedOrder(result);
       setCart([]);
       setNote('');
+      setAppliedCoupon(null);
     } catch (err) {
       setSubmitError(err?.message || 'Couldn’t submit your proxy order. Please try again.');
     } finally {
@@ -570,11 +746,13 @@ export default function ShopScreen({ onBack }) {
         uid: user.uid,
         username: profile?.username || 'Player',
         items: resolvedCatalogCart.map((it) => ({ proxyId: it.proxyId, name: it.name, qty: it.qty })),
-        note: catalogNote
+        note: catalogNote,
+        couponCode: catalogCouponCalc?.valid && catalogCoupon ? catalogCoupon.code : ''
       });
       setPlacedOrder(result);
       setCatalogCart([]);
       setCatalogNote('');
+      setCatalogCoupon(null);
     } catch (err) {
       setCatalogError(err?.message || 'Couldn’t place your order. Please try again.');
     } finally {
@@ -699,6 +877,7 @@ export default function ShopScreen({ onBack }) {
             paymentStatus={placedOrder.paymentStatus || 'unpaid'}
             paymentMethod={placedOrder.paymentMethod || ''}
             shop={shop}
+            canPayCash={canPayCash}
             onMarkedSent={(method) =>
               setPlacedOrder((cur) => (cur ? { ...cur, paymentStatus: 'sent', paymentMethod: method } : cur))
             }
@@ -921,15 +1100,40 @@ export default function ShopScreen({ onBack }) {
                   ))}
                 </ul>
 
+                <CouponField
+                  subtotal={catalogSubtotalPrice}
+                  applied={catalogCoupon}
+                  onApply={setCatalogCoupon}
+                  onClear={() => setCatalogCoupon(null)}
+                  disabled={catalogSubmitting}
+                />
+
                 <div className="space-y-1.5 rounded-2xl bg-ink-900/90 p-3.5 ring-1 ring-white/10">
+                  {catalogDiscount > 0 && (
+                    <div className="flex items-center justify-between text-[11px] font-bold text-fuchsia-300">
+                      <span className="inline-flex items-center gap-1">
+                        <Tag className="h-3 w-3" /> Coupon {catalogCoupon?.code}
+                      </span>
+                      <span className="tabular-nums">-{formatMoney(catalogDiscount)}</span>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between text-xs text-zinc-400">
                     <span>
                       {catalogTotalCards} custom {catalogTotalCards === 1 ? 'proxy' : 'proxies'}
                     </span>
-                    <span className="text-lg font-black text-white tabular-nums">{formatMoney(catalogTotalPrice)}</span>
+                    <div className="flex items-baseline gap-2">
+                      {catalogDiscount > 0 && (
+                        <span className="text-xs text-zinc-500 line-through tabular-nums">
+                          {formatMoney(catalogSubtotalPrice)}
+                        </span>
+                      )}
+                      <span className="text-lg font-black text-white tabular-nums">{formatMoney(catalogTotalPrice)}</span>
+                    </div>
                   </div>
                   <p className="text-[11px] text-zinc-500">
-                    Pay upfront via Venmo, Cash App, or PayPal right after placing your order.
+                    {catalogTotalPrice <= 0
+                      ? 'Covered 100% by coupon · no payment needed!'
+                      : 'Pay upfront via Venmo, Cash App, or PayPal right after placing your order.'}
                   </p>
                 </div>
 
@@ -1647,12 +1851,27 @@ export default function ShopScreen({ onBack }) {
                           </span>
                         </div>
                       )}
+                      {discountAmount > 0 && (
+                        <div className="flex items-center justify-between font-bold text-fuchsia-300">
+                          <span className="flex items-center gap-1">
+                            <Tag className="h-3 w-3" /> Coupon {appliedCoupon?.code}
+                          </span>
+                          <span className="tabular-nums">-{formatMoney(discountAmount)}</span>
+                        </div>
+                      )}
                     </div>
                     <div className="flex items-center justify-between border-t border-white/5 pt-2 text-xs text-zinc-300">
                       <span className="font-bold">
                         Total · {sheetsNeeded} {sheetsNeeded === 1 ? 'sheet' : 'sheets'}
                       </span>
-                      <span className="text-lg font-black text-white tabular-nums">{formatMoney(totalPrice)}</span>
+                      <div className="flex items-baseline gap-2">
+                        {discountAmount > 0 && (
+                          <span className="text-xs text-zinc-500 line-through tabular-nums">
+                            {formatMoney(subtotalPrice)}
+                          </span>
+                        )}
+                        <span className="text-lg font-black text-white tabular-nums">{formatMoney(totalPrice)}</span>
+                      </div>
                     </div>
                     {emptyRegularSlots > 0 && !overStock && !ordersBlocked && (
                       <p className="text-[11px] font-semibold text-emerald-300/90">
@@ -1667,9 +1886,20 @@ export default function ShopScreen({ onBack }) {
                       </p>
                     )}
                     <p className="text-[11px] text-zinc-500">
-                      Foil cards print on separate {CARDS_PER_SHEET}-card foil sheets (+{formatMoney(shop.foilFeePerSheet)}/sheet). Pay upfront via Venmo, Cash App, or PayPal after placing your order.
+                      Foil cards print on separate {CARDS_PER_SHEET}-card foil sheets (+{formatMoney(shop.foilFeePerSheet)}/sheet).{' '}
+                      {totalPrice <= 0
+                        ? 'Covered 100% by coupon!'
+                        : 'Pay upfront via Venmo, Cash App, or PayPal after placing your order.'}
                     </p>
                   </div>
+
+                  <CouponField
+                    subtotal={subtotalPrice}
+                    applied={appliedCoupon}
+                    onApply={setAppliedCoupon}
+                    onClear={() => setAppliedCoupon(null)}
+                    disabled={ordersBlocked || submitting}
+                  />
 
                   {overStock && !ordersBlocked && (
                     <div className="flex items-start gap-2 rounded-2xl bg-amber-400/15 p-3 text-xs font-semibold text-amber-200 ring-1 ring-amber-400/40">
@@ -1758,6 +1988,12 @@ export default function ShopScreen({ onBack }) {
                               {o.orderCode}
                             </span>
                           )}
+                          {o.couponCode && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-fuchsia-500/15 px-2 py-0.5 font-mono text-[10px] font-black text-fuchsia-200 ring-1 ring-fuchsia-400/35">
+                              <Tag className="h-2.5 w-2.5" /> {o.couponCode}
+                              {o.discountAmount > 0 ? ` (-${formatMoney(o.discountAmount)})` : ''}
+                            </span>
+                          )}
                           {isCatalogOrder && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-violet-500/20 px-2 py-0.5 text-[10px] font-black text-violet-200 ring-1 ring-violet-400/35">
                               <Sparkles className="h-2.5 w-2.5" /> Shop Proxy
@@ -1796,6 +2032,7 @@ export default function ShopScreen({ onBack }) {
                         paymentStatus={payStatus}
                         paymentMethod={o.paymentMethod || ''}
                         shop={shop}
+                        canPayCash={canPayCash}
                         compact
                       />
                     )}

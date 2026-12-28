@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Banknote,
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   CreditCard,
   Download,
@@ -19,9 +21,12 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Search,
   Sparkles,
   Store,
+  Tag,
   Trash2,
+  UserCheck,
   X
 } from 'lucide-react';
 import CardImage from '../components/CardImage';
@@ -34,8 +39,12 @@ import {
   PAYMENT_STATUS,
   adminCreateShopProxy,
   adminDeleteProxyOrder,
+  adminDeleteShopCoupon,
   adminDeleteShopProxy,
+  adminSaveShopCoupon,
   adminSaveShopSettings,
+  adminSetCashTrustedUids,
+  adminToggleShopCoupon,
   adminUpdateProxyOrder,
   adminUpdateShopProxy,
   availableFoilSheetsFrom,
@@ -44,7 +53,9 @@ import {
   fetchOrderImages,
   formatMoney,
   formatOrderListTxt,
+  normalizeCouponCode,
   orderHasTxtList,
+  subscribeShopCoupons,
   subscribeShopProxies
 } from '../lib/shop';
 
@@ -229,6 +240,12 @@ function ProxyOrderCard({ order, index, shopProxyMap, adminUid, onSelectUid }) {
             {hasPastedList && (
               <span className="rounded-full bg-amber-400/15 px-2 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-amber-400/30">
                 List
+              </span>
+            )}
+            {order.couponCode && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-fuchsia-500/15 px-2 py-0.5 font-mono text-[10px] font-black text-fuchsia-200 ring-1 ring-fuchsia-400/35">
+                <Tag className="h-2.5 w-2.5" /> {order.couponCode}
+                {order.discountAmount > 0 ? ` (-${formatMoney(order.discountAmount)})` : ''}
               </span>
             )}
             {order.materialsRestocked && (
@@ -980,15 +997,461 @@ function ShopCustomProxiesManager({ proxies, adminUid }) {
   );
 }
 
-export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUid }) {
+const DURATION_PRESETS = [
+  { id: 'never', label: 'No expiry', ms: 0 },
+  { id: '24h', label: '24 hrs', ms: 24 * 60 * 60 * 1000 },
+  { id: '3d', label: '3 days', ms: 3 * 24 * 60 * 60 * 1000 },
+  { id: '7d', label: '7 days', ms: 7 * 24 * 60 * 60 * 1000 },
+  { id: '30d', label: '30 days', ms: 30 * 24 * 60 * 60 * 1000 },
+  { id: 'custom', label: 'Custom', ms: -1 }
+];
+
+function toDatetimeLocalValue(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function ShopCouponsManager({ adminUid }) {
+  const [coupons, setCoupons] = useState([]);
+  const [showForm, setShowForm] = useState(false);
+  const [editingCode, setEditingCode] = useState(null);
+  const [code, setCode] = useState('');
+  const [type, setType] = useState('percent'); // 'percent' | 'fixed'
+  const [valueStr, setValueStr] = useState('15');
+  const [durationId, setDurationId] = useState('7d');
+  const [customExpires, setCustomExpires] = useState('');
+  const [maxUsesStr, setMaxUsesStr] = useState('0');
+  const [minOrderStr, setMinOrderStr] = useState('0');
+  const [note, setNote] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+  const [copiedCode, setCopiedCode] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => subscribeShopCoupons(setCoupons), []);
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => clearInterval(id);
+  }, []);
+
+  const resetForm = () => {
+    setEditingCode(null);
+    setCode('');
+    setType('percent');
+    setValueStr('15');
+    setDurationId('7d');
+    setCustomExpires('');
+    setMaxUsesStr('0');
+    setMinOrderStr('0');
+    setNote('');
+    setErr('');
+  };
+
+  const openNew = () => {
+    resetForm();
+    setShowForm(true);
+  };
+
+  const openEdit = (c) => {
+    setEditingCode(c.code);
+    setCode(c.code);
+    setType(c.type);
+    setValueStr(String(c.value));
+    if (c.expiresMs > 0) {
+      setDurationId('custom');
+      setCustomExpires(toDatetimeLocalValue(c.expiresMs));
+    } else {
+      setDurationId('never');
+      setCustomExpires('');
+    }
+    setMaxUsesStr(String(c.maxUses || 0));
+    setMinOrderStr(String(c.minOrder || 0));
+    setNote(c.note || '');
+    setErr('');
+    setShowForm(true);
+  };
+
+  const computeExpiresDate = () => {
+    if (durationId === 'never') return null;
+    if (durationId === 'custom') {
+      if (!customExpires) return null;
+      const d = new Date(customExpires);
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+    const preset = DURATION_PRESETS.find((p) => p.id === durationId);
+    if (!preset || preset.ms <= 0) return null;
+    return new Date(Date.now() + preset.ms);
+  };
+
+  const saveCoupon = async (e) => {
+    e.preventDefault();
+    setErr('');
+    if (durationId === 'custom' && !customExpires) {
+      setErr('Pick an expiration date & time, or choose another duration.');
+      return;
+    }
+    const expiresAtDate = computeExpiresDate();
+    if (durationId === 'custom' && (!expiresAtDate || expiresAtDate.getTime() <= Date.now())) {
+      setErr('Expiration date must be in the future.');
+      return;
+    }
+    setSaving(true);
+    try {
+      await adminSaveShopCoupon({
+        code: editingCode || code,
+        type,
+        value: parseFloat(valueStr),
+        active: true,
+        expiresAtDate,
+        maxUses: parseInt(maxUsesStr, 10) || 0,
+        minOrder: parseFloat(minOrderStr) || 0,
+        note,
+        adminUid
+      });
+      setShowForm(false);
+      resetForm();
+    } catch (e2) {
+      setErr(e2?.message || 'Could not save coupon.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const copyCode = async (c) => {
+    try {
+      await navigator.clipboard?.writeText?.(c);
+      setCopiedCode(c);
+      setTimeout(() => setCopiedCode(''), 1500);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const activeCount = coupons.filter(
+    (c) => c.active && (!c.expiresMs || c.expiresMs > nowMs) && (!c.maxUses || c.usedCount < c.maxUses)
+  ).length;
+
+  return (
+    <section className="space-y-4 rounded-3xl bg-ink-850 p-5 ring-1 ring-white/10">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="flex items-center gap-2 text-lg font-black text-white">
+            <Tag className="h-5 w-5 text-fuchsia-400" /> Coupon Codes
+          </h2>
+          <p className="text-xs text-zinc-400">
+            Create % or $ off promo codes with custom durations, usage caps, or minimum order totals.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="rounded-xl bg-ink-900 px-3 py-1.5 text-xs font-black text-fuchsia-300 ring-1 ring-white/10">
+            {activeCount} active
+          </span>
+          <button
+            type="button"
+            onClick={() => (showForm ? (setShowForm(false), resetForm()) : openNew())}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-fuchsia-500/20 px-3 py-1.5 text-xs font-black text-fuchsia-200 ring-1 ring-fuchsia-400/40 hover:bg-fuchsia-500/30 active:scale-95"
+          >
+            {showForm ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+            {showForm ? 'Cancel' : 'New coupon'}
+          </button>
+        </div>
+      </div>
+
+      {showForm && (
+        <form onSubmit={saveCoupon} className="space-y-3 rounded-2xl bg-ink-900/90 p-4 ring-1 ring-fuchsia-400/25">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <label className="space-y-1">
+              <span className="block text-[10px] font-black uppercase tracking-wider text-zinc-400">
+                Coupon Code *
+              </span>
+              <input
+                type="text"
+                maxLength={24}
+                disabled={Boolean(editingCode)}
+                value={code}
+                onChange={(e) => setCode(normalizeCouponCode(e.target.value))}
+                placeholder="e.g. LAUNCH20"
+                className="w-full rounded-xl bg-ink-800 px-3 py-2 font-mono text-xs font-black uppercase tracking-wider text-white ring-1 ring-white/10 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-fuchsia-400/70 disabled:opacity-60"
+              />
+            </label>
+
+            <div className="space-y-1">
+              <span className="block text-[10px] font-black uppercase tracking-wider text-zinc-400">Discount Type</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {[
+                  { id: 'percent', label: '% Off' },
+                  { id: 'fixed', label: '$ Off' }
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setType(opt.id)}
+                    className={`rounded-xl py-2 text-xs font-black ring-1 transition ${
+                      type === opt.id
+                        ? 'bg-fuchsia-500/25 text-fuchsia-200 ring-fuchsia-400/50'
+                        : 'bg-ink-800 text-zinc-400 ring-white/10 hover:text-zinc-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="space-y-1">
+              <span className="block text-[10px] font-black uppercase tracking-wider text-zinc-400">
+                {type === 'percent' ? 'Percent Off (1–100) *' : 'Dollar Amount Off *'}
+              </span>
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-black text-zinc-400">
+                  {type === 'percent' ? '%' : '$'}
+                </span>
+                <input
+                  type="number"
+                  min={type === 'percent' ? 1 : 0.01}
+                  max={type === 'percent' ? 100 : 9999}
+                  step={type === 'percent' ? '1' : '0.50'}
+                  value={valueStr}
+                  onChange={(e) => setValueStr(e.target.value)}
+                  className="w-full rounded-xl bg-ink-800 py-2 pl-7 pr-3 text-xs font-black tabular-nums text-white ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-fuchsia-400/70"
+                />
+              </div>
+            </label>
+          </div>
+
+          {/* Duration / Expiration */}
+          <div className="space-y-2">
+            <span className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-zinc-400">
+              <Clock className="h-3 w-3 text-fuchsia-300" /> Duration / Expiration
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {DURATION_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setDurationId(p.id);
+                    if (p.id === 'custom' && !customExpires) {
+                      setCustomExpires(toDatetimeLocalValue(Date.now() + 7 * 24 * 60 * 60 * 1000));
+                    }
+                  }}
+                  className={`rounded-xl px-3 py-1.5 text-xs font-bold ring-1 transition ${
+                    durationId === p.id
+                      ? 'bg-white text-ink-950 ring-white'
+                      : 'bg-ink-800 text-zinc-300 ring-white/10 hover:text-white'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            {durationId === 'custom' && (
+              <input
+                type="datetime-local"
+                value={customExpires}
+                onChange={(e) => setCustomExpires(e.target.value)}
+                className="w-full max-w-xs rounded-xl bg-ink-800 px-3 py-2 text-xs font-bold text-white ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-fuchsia-400/70"
+              />
+            )}
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-3">
+            <label className="space-y-1">
+              <span className="block text-[10px] font-black uppercase tracking-wider text-zinc-400">
+                Max Uses (0 = unlimited)
+              </span>
+              <input
+                type="number"
+                min={0}
+                value={maxUsesStr}
+                onChange={(e) => setMaxUsesStr(e.target.value)}
+                className="w-full rounded-xl bg-ink-800 px-3 py-2 text-xs font-black tabular-nums text-white ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-fuchsia-400/70"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[10px] font-black uppercase tracking-wider text-zinc-400">
+                Min Order $ (0 = none)
+              </span>
+              <input
+                type="number"
+                min={0}
+                step="0.50"
+                value={minOrderStr}
+                onChange={(e) => setMinOrderStr(e.target.value)}
+                className="w-full rounded-xl bg-ink-800 px-3 py-2 text-xs font-black tabular-nums text-white ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-fuchsia-400/70"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[10px] font-black uppercase tracking-wider text-zinc-400">
+                Note (optional)
+              </span>
+              <input
+                type="text"
+                maxLength={120}
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder="e.g. Launch weekend promo"
+                className="w-full rounded-xl bg-ink-800 px-3 py-2 text-xs text-white ring-1 ring-white/10 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-fuchsia-400/70"
+              />
+            </label>
+          </div>
+
+          {err && <p className="text-xs font-bold text-blood-300">{err}</p>}
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 rounded-2xl bg-gradient-to-b from-fuchsia-500 to-fuchsia-600 px-5 py-2 text-xs font-black text-white ring-1 ring-white/15 active:scale-95 disabled:opacity-40"
+            >
+              <Check className="h-4 w-4" />
+              {saving ? 'Saving…' : editingCode ? 'Save changes' : 'Create coupon'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {coupons.length === 0 ? (
+        <p className="rounded-2xl bg-ink-900/70 p-4 text-center text-xs text-zinc-500 ring-1 ring-white/5">
+          No coupon codes yet. Click <b className="text-zinc-300">New coupon</b> to create one.
+        </p>
+      ) : (
+        <ul className="grid gap-2.5 sm:grid-cols-2">
+          {coupons.map((c) => {
+            const isExpired = c.expiresMs > 0 && nowMs >= c.expiresMs;
+            const isMaxed = c.maxUses > 0 && c.usedCount >= c.maxUses;
+            const status = !c.active
+              ? { label: 'Paused', cls: 'bg-zinc-500/20 text-zinc-300 ring-white/15' }
+              : isExpired
+                ? { label: 'Expired', cls: 'bg-blood-500/15 text-blood-300 ring-blood-500/35' }
+                : isMaxed
+                  ? { label: 'Limit Reached', cls: 'bg-amber-400/15 text-amber-300 ring-amber-400/35' }
+                  : { label: 'Active', cls: 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/35' };
+
+            return (
+              <li key={c.code} className="space-y-2 rounded-2xl bg-ink-900/90 p-3.5 ring-1 ring-white/10">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => copyCode(c.code)}
+                        title="Copy coupon code"
+                        className="inline-flex items-center gap-1 rounded-lg bg-ink-800 px-2 py-0.5 font-mono text-xs font-black tracking-wider text-white ring-1 ring-white/15 hover:bg-ink-700"
+                      >
+                        {c.code}
+                        {copiedCode === c.code ? (
+                          <Check className="h-3 w-3 text-emerald-300" />
+                        ) : (
+                          <Copy className="h-3 w-3 text-zinc-400" />
+                        )}
+                      </button>
+                      <span className="rounded-full bg-fuchsia-500/20 px-2 py-0.5 text-[10px] font-black text-fuchsia-200 ring-1 ring-fuchsia-400/35">
+                        {c.type === 'percent' ? `${c.value}% OFF` : `${formatMoney(c.value)} OFF`}
+                      </span>
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase tracking-wider ring-1 ${status.cls}`}>
+                        {status.label}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      {c.expiresMs > 0 ? `Expires ${fmtTime(c.expiresMs)}` : 'No expiration'}
+                      {' · '}
+                      {c.maxUses > 0 ? `${c.usedCount}/${c.maxUses} uses` : `${c.usedCount} ${c.usedCount === 1 ? 'use' : 'uses'}`}
+                      {c.minOrder > 0 ? ` · Min ${formatMoney(c.minOrder)}` : ''}
+                    </p>
+                    {c.note && <p className="truncate text-[11px] text-zinc-500">{c.note}</p>}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => adminToggleShopCoupon(c.code, !c.active, adminUid).catch((e) => alert(e.message))}
+                      title={c.active ? 'Pause coupon' : 'Resume coupon'}
+                      className="grid h-7 w-7 place-items-center rounded-lg bg-ink-800 text-zinc-300 ring-1 ring-white/10 hover:text-white"
+                    >
+                      {c.active ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5 text-emerald-300" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEdit(c)}
+                      title="Edit coupon"
+                      className="grid h-7 w-7 place-items-center rounded-lg bg-ink-800 text-zinc-300 ring-1 ring-white/10 hover:text-white"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        confirm(`Delete coupon "${c.code}"?`) &&
+                        adminDeleteShopCoupon(c.code, adminUid).catch((e) => alert(e.message))
+                      }
+                      title="Delete coupon"
+                      className="grid h-7 w-7 place-items-center rounded-lg bg-ink-800 text-zinc-400 ring-1 ring-white/10 hover:text-blood-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+export default function ProxyShopTab({ shop, orders, players = [], index, adminUid, onSelectUid }) {
   const [draft, setDraft] = useState(null);
   const [savingInv, setSavingInv] = useState(false);
   const [invMsg, setInvMsg] = useState('');
   const [filter, setFilter] = useState('all');
   const [shopProxies, setShopProxies] = useState([]);
+  const [cashSearch, setCashSearch] = useState('');
+  const [cashBusy, setCashBusy] = useState(false);
 
   useEffect(() => subscribeShopProxies(setShopProxies), []);
   const shopProxyMap = useMemo(() => new Map(shopProxies.map((p) => [p.id, p])), [shopProxies]);
+  const playerMap = useMemo(() => new Map(players.map((p) => [p.id, p])), [players]);
+  const cashTrustedUids = useMemo(() => shop.cashTrustedUids ?? [], [shop.cashTrustedUids]);
+  const cashTrustedSet = useMemo(() => new Set(cashTrustedUids), [cashTrustedUids]);
+
+  const cashSearchResults = useMemo(() => {
+    const q = cashSearch.trim().toLowerCase();
+    if (!q) return [];
+    return players
+      .filter((p) => {
+        if (cashTrustedSet.has(p.id)) return false;
+        const uname = String(p.username || '').toLowerCase();
+        return uname.includes(q) || p.id.toLowerCase().includes(q);
+      })
+      .slice(0, 6);
+  }, [cashSearch, players, cashTrustedSet]);
+
+  const addCashTrusted = async (uid) => {
+    if (!uid || cashTrustedSet.has(uid)) return;
+    setCashBusy(true);
+    try {
+      await adminSetCashTrustedUids([...cashTrustedUids, uid], adminUid);
+      setCashSearch('');
+    } finally {
+      setCashBusy(false);
+    }
+  };
+
+  const removeCashTrusted = async (uid) => {
+    setCashBusy(true);
+    try {
+      await adminSetCashTrustedUids(
+        cashTrustedUids.filter((u) => u !== uid),
+        adminUid
+      );
+    } finally {
+      setCashBusy(false);
+    }
+  };
 
   const paper = draft?.paper ?? shop.paper;
   const pouches = draft?.pouches ?? shop.pouches;
@@ -1317,6 +1780,83 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
           </div>
         </div>
 
+        {/* Cash-Trusted Accounts (4th Payment Option) */}
+        <div className="space-y-2.5 rounded-2xl bg-ink-900/90 p-3.5 ring-1 ring-emerald-500/20">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-sm font-black text-white">
+              <Banknote className="h-4 w-4 text-emerald-400" /> Cash-Trusted Accounts
+            </span>
+            <span className="text-[11px] text-zinc-500">
+              Only these accounts see a 4th <strong className="text-emerald-300">Pay Cash</strong> option
+            </span>
+          </div>
+
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+            <input
+              type="text"
+              value={cashSearch}
+              onChange={(e) => setCashSearch(e.target.value)}
+              placeholder="Search player username to grant cash payment…"
+              className="w-full rounded-xl bg-ink-800 py-2 pl-9 pr-3 text-xs font-bold text-white ring-1 ring-white/10 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-emerald-400/70"
+            />
+            {cashSearchResults.length > 0 && (
+              <ul className="mt-1.5 divide-y divide-white/5 overflow-hidden rounded-xl bg-ink-850 ring-1 ring-white/10">
+                {cashSearchResults.map((p) => (
+                  <li key={p.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                    <span className="truncate font-bold text-white">{p.username || p.id}</span>
+                    <button
+                      type="button"
+                      disabled={cashBusy}
+                      onClick={() => addCashTrusted(p.id)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[11px] font-black text-emerald-200 ring-1 ring-emerald-400/35 hover:bg-emerald-500/30 disabled:opacity-40"
+                    >
+                      <Plus className="h-3 w-3" /> Allow Cash
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {cashSearch.trim() && cashSearchResults.length === 0 && (
+              <p className="mt-1.5 text-[11px] text-zinc-500">No matching untrusted accounts found.</p>
+            )}
+          </div>
+
+          {cashTrustedUids.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5">
+              {cashTrustedUids.map((uid) => {
+                const p = playerMap.get(uid);
+                return (
+                  <span
+                    key={uid}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 py-1 pl-2.5 pr-1.5 text-[11px] font-bold text-emerald-200 ring-1 ring-emerald-400/35"
+                  >
+                    <UserCheck className="h-3 w-3 text-emerald-300" />
+                    <button
+                      type="button"
+                      onClick={() => onSelectUid?.(uid)}
+                      className="hover:underline"
+                    >
+                      {p?.username || uid.slice(0, 8)}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cashBusy}
+                      onClick={() => removeCashTrusted(uid)}
+                      aria-label={`Remove ${p?.username || uid} from cash-trusted`}
+                      className="grid h-4 w-4 place-items-center rounded-full text-emerald-300/80 hover:bg-emerald-500/25 hover:text-white disabled:opacity-40"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-[11px] text-zinc-500">No cash-trusted accounts yet.</p>
+          )}
+        </div>
+
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           {invMsg ? <p className="text-xs font-bold text-emerald-300">{invMsg}</p> : <span />}
           <button
@@ -1330,6 +1870,9 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
           </button>
         </div>
       </section>
+
+      {/* ---- Coupon Codes ---- */}
+      <ShopCouponsManager adminUid={adminUid} />
 
       {/* ---- Shop Custom Proxies (Specific Custom Arts with Stock & Per-Card Toggle) ---- */}
       <ShopCustomProxiesManager proxies={shopProxies} adminUid={adminUid} />
