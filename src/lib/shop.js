@@ -17,12 +17,15 @@ import {
 import { db } from './firebase';
 import { tsToMs } from './bounty';
 
-export const CARDS_PER_SHEET = 9;
+export const CARDS_PER_SHEET = 7;
 export const DEFAULT_SHOP_SETTINGS = {
   paper: 0,
   pouches: 0,
+  foilSheets: 0,
+  foilBacks: 0,
   ink: 'high', // 'high' | 'medium' | 'low' (informational only; does not block orders)
   pricePerSheet: 3,
+  foilFeePerSheet: 2,
   ordersClosed: false
 };
 
@@ -55,14 +58,65 @@ export function availableSheetsFrom(settings) {
   return Math.min(paper, pouches);
 }
 
+export function availableFoilSheetsFrom(settings) {
+  const paper = Math.max(0, Math.floor(Number(settings?.paper) || 0));
+  const foilSheets = Math.max(0, Math.floor(Number(settings?.foilSheets) || 0));
+  const foilBacks = Math.max(0, Math.floor(Number(settings?.foilBacks) || 0));
+  return Math.min(paper, foilSheets, foilBacks);
+}
+
 export function normalizeShopSettings(raw) {
   const paper = Math.max(0, Math.floor(Number(raw?.paper) || 0));
   const pouches = Math.max(0, Math.floor(Number(raw?.pouches) || 0));
+  const foilSheets = Math.max(0, Math.floor(Number(raw?.foilSheets) || 0));
+  const foilBacks = Math.max(0, Math.floor(Number(raw?.foilBacks) || 0));
   const ink = ['high', 'medium', 'low'].includes(raw?.ink) ? raw.ink : 'high';
   const rawPrice = Number(raw?.pricePerSheet);
   const pricePerSheet = Number.isFinite(rawPrice) && rawPrice >= 0 ? Number(rawPrice.toFixed(2)) : 3;
+  const rawFoilFee = Number(raw?.foilFeePerSheet);
+  const foilFeePerSheet = Number.isFinite(rawFoilFee) && rawFoilFee >= 0 ? Number(rawFoilFee.toFixed(2)) : 2;
   const ordersClosed = Boolean(raw?.ordersClosed);
-  return { paper, pouches, ink, pricePerSheet, ordersClosed };
+  return { paper, pouches, foilSheets, foilBacks, ink, pricePerSheet, foilFeePerSheet, ordersClosed };
+}
+
+// Compute separate regular (pouch) vs foil sheet counts and pricing (7 cards per sheet).
+export function calculateOrderBreakdown(items, settings = DEFAULT_SHOP_SETTINGS) {
+  let regularCards = 0;
+  let foilCards = 0;
+  for (const it of items ?? []) {
+    const qty = Math.max(0, Math.min(99, Math.floor(Number(it?.qty) || 0)));
+    const foilQty = Math.max(0, Math.min(qty, Math.floor(Number(it?.foilQty) || 0)));
+    foilCards += foilQty;
+    regularCards += qty - foilQty;
+  }
+  const totalCards = regularCards + foilCards;
+  const regularSheets = sheetsForCards(regularCards);
+  const foilSheets = sheetsForCards(foilCards);
+  const sheets = regularSheets + foilSheets;
+  const pricePerSheet = Math.max(0, Number(settings?.pricePerSheet ?? DEFAULT_SHOP_SETTINGS.pricePerSheet) || 0);
+  const foilFeePerSheet = Math.max(0, Number(settings?.foilFeePerSheet ?? DEFAULT_SHOP_SETTINGS.foilFeePerSheet) || 0);
+  const baseCost = Number((sheets * pricePerSheet).toFixed(2));
+  const foilCost = Number((foilSheets * foilFeePerSheet).toFixed(2));
+  const totalPrice = Number((baseCost + foilCost).toFixed(2));
+  const emptyRegularSlots =
+    regularCards > 0 ? (CARDS_PER_SHEET - (regularCards % CARDS_PER_SHEET)) % CARDS_PER_SHEET : 0;
+  const emptyFoilSlots =
+    foilCards > 0 ? (CARDS_PER_SHEET - (foilCards % CARDS_PER_SHEET)) % CARDS_PER_SHEET : 0;
+  return {
+    totalCards,
+    regularCards,
+    foilCards,
+    regularSheets,
+    foilSheets,
+    sheets,
+    pricePerSheet,
+    foilFeePerSheet,
+    baseCost,
+    foilCost,
+    totalPrice,
+    emptyRegularSlots,
+    emptyFoilSlots
+  };
 }
 
 export function formatMoney(n) {
@@ -281,28 +335,53 @@ export function orderHasTxtList(order) {
 export function formatOrderListTxt(order) {
   const listItems = (order?.items ?? []).filter((it) => it.kind !== 'custom');
   const customItems = (order?.items ?? []).filter((it) => it.kind === 'custom');
-  const lines = listItems.map((it) => `${it.qty}x${it.cardId || it.name}`);
+  const regularLines = [];
+  const foilLines = [];
+  for (const it of listItems) {
+    const qty = Math.max(0, Math.floor(Number(it.qty) || 0));
+    const foilQty = Math.max(0, Math.min(qty, Math.floor(Number(it.foilQty) || 0)));
+    const regQty = qty - foilQty;
+    const label = it.cardId || it.name;
+    if (regQty > 0) regularLines.push(`${regQty}x${label}`);
+    if (foilQty > 0) foilLines.push(`${foilQty}x${label}`);
+  }
+  const lines = [];
+  if (regularLines.length) {
+    if (foilLines.length) lines.push('# Regular (non-foil) sheets:');
+    lines.push(...regularLines);
+  }
+  if (foilLines.length) {
+    if (lines.length) lines.push('');
+    lines.push('# Foil sheets:');
+    lines.push(...foilLines);
+  }
   if (customItems.length) {
     if (lines.length) lines.push('');
     lines.push('# Custom art images (download separately in Admin Panel):');
-    customItems.forEach((it) => lines.push(`# ${it.qty}x ${it.name}`));
+    customItems.forEach((it) => {
+      const foilQty = Math.max(0, Math.min(it.qty || 0, Math.floor(Number(it.foilQty) || 0)));
+      lines.push(`# ${it.qty}x ${it.name}${foilQty > 0 ? ` (${foilQty} foil)` : ''}`);
+    });
   }
   return `${lines.join('\n')}\n`;
 }
 
-// Atomically validate stock, decrement paper & pouches, and create the proxy order + custom image docs.
+// Atomically validate stock, decrement paper, pouches (regular), & foilSheets (foil), and create the proxy order + custom image docs.
 export async function submitProxyOrder({ uid, username, items, note = '' }) {
   if (!uid) throw new Error('Sign in to place a proxy order.');
   if (!items?.length) throw new Error('Add at least one card to your order.');
 
   const cleanItems = items.map((it, idx) => {
     const kind = it.kind === 'custom' ? 'custom' : it.kind === 'list' ? 'list' : 'db';
+    const qty = Math.max(1, Math.min(99, Math.floor(Number(it.qty) || 1)));
+    const foilQty = Math.max(0, Math.min(qty, Math.floor(Number(it.foilQty) || 0)));
     return {
       itemId: it.itemId || `item_${idx + 1}`,
       kind,
       cardId: kind !== 'custom' ? String(it.cardId || '').slice(0, 40) : '',
       name: String(it.name || it.cardId || 'Custom proxy').trim().slice(0, 80) || 'Custom proxy',
-      qty: Math.max(1, Math.min(99, Math.floor(Number(it.qty) || 1)))
+      qty,
+      foilQty
     };
   });
 
@@ -310,36 +389,48 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
     throw new Error('Orders can have at most 100 unique card lines. Please split into two orders.');
   }
 
-  const totalCards = cleanItems.reduce((n, it) => n + it.qty, 0);
-  if (totalCards > 900) {
-    throw new Error('Orders are limited to 900 total cards (100 sheets) at a time.');
+  const prelim = calculateOrderBreakdown(cleanItems);
+  if (prelim.totalCards > 700) {
+    throw new Error('Orders are limited to 700 total cards (100 sheets) at a time.');
   }
-  const sheets = sheetsForCards(totalCards);
-  if (sheets <= 0) throw new Error('Add at least one card to your order.');
+  if (prelim.sheets <= 0) throw new Error('Add at least one card to your order.');
 
   const orderRef = doc(proxyOrdersRef());
 
-  // 1. Atomically check live stock, deduct paper & pouches, and write the order doc.
+  // 1. Atomically check live stock, deduct paper, pouches (regular), & foilSheets (foil), and write the order doc.
   const summary = await runTransaction(db, async (tx) => {
     const shopSnap = await tx.get(shopDocRef());
     const settings = normalizeShopSettings(shopSnap.exists() ? shopSnap.data() : DEFAULT_SHOP_SETTINGS);
     if (settings.ordersClosed) {
       throw new Error('Not taking proxy orders at this time. Please check back later!');
     }
-    const avail = availableSheetsFrom(settings);
-    if (avail <= 0) {
-      throw new Error('The proxy shop is currently out of stock. Check back soon!');
-    }
-    if (sheets > avail) {
+    const calc = calculateOrderBreakdown(cleanItems, settings);
+    if (settings.paper < calc.sheets) {
       throw new Error(
-        `Not enough materials in stock for ${sheets} ${sheets === 1 ? 'sheet' : 'sheets'}. Only ${avail} ${avail === 1 ? 'sheet' : 'sheets'} (up to ${avail * CARDS_PER_SHEET} cards) available right now.`
+        `Not enough paper in stock for ${calc.sheets} total ${calc.sheets === 1 ? 'sheet' : 'sheets'}. Only ${settings.paper} paper available right now.`
+      );
+    }
+    if (settings.pouches < calc.regularSheets) {
+      throw new Error(
+        `Not enough pouches in stock for ${calc.regularSheets} regular ${calc.regularSheets === 1 ? 'sheet' : 'sheets'}. Only ${settings.pouches} ${settings.pouches === 1 ? 'pouch' : 'pouches'} available right now.`
+      );
+    }
+    if (settings.foilSheets < calc.foilSheets) {
+      throw new Error(
+        `Not enough foil sheets in stock for ${calc.foilSheets} foil ${calc.foilSheets === 1 ? 'sheet' : 'sheets'}. Only ${settings.foilSheets} foil ${settings.foilSheets === 1 ? 'sheet' : 'sheets'} available right now.`
+      );
+    }
+    if (settings.foilBacks < calc.foilSheets) {
+      throw new Error(
+        `Not enough non-foil backs in stock for ${calc.foilSheets} foil ${calc.foilSheets === 1 ? 'sheet' : 'sheets'}. Only ${settings.foilBacks} available right now.`
       );
     }
 
-    const totalPrice = Number((sheets * settings.pricePerSheet).toFixed(2));
     tx.update(shopDocRef(), {
-      paper: settings.paper - sheets,
-      pouches: settings.pouches - sheets,
+      paper: settings.paper - calc.sheets,
+      pouches: settings.pouches - calc.regularSheets,
+      foilSheets: settings.foilSheets - calc.foilSheets,
+      foilBacks: settings.foilBacks - calc.foilSheets,
       lastOrderId: orderRef.id,
       updatedAt: serverTimestamp()
     });
@@ -348,10 +439,15 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
       uid,
       username: String(username || 'Player').slice(0, 40),
       items: cleanItems,
-      totalCards,
-      sheets,
+      totalCards: calc.totalCards,
+      regularCards: calc.regularCards,
+      foilCards: calc.foilCards,
+      sheets: calc.sheets,
+      regularSheets: calc.regularSheets,
+      foilSheets: calc.foilSheets,
       pricePerSheet: settings.pricePerSheet,
-      totalPrice,
+      foilFeePerSheet: settings.foilFeePerSheet,
+      totalPrice: calc.totalPrice,
       note: String(note || '').trim().slice(0, 300),
       status: 'pending',
       materialsDeducted: true,
@@ -360,7 +456,15 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
       createdAt: serverTimestamp()
     });
 
-    return { orderId: orderRef.id, sheets, totalCards, totalPrice };
+    return {
+      orderId: orderRef.id,
+      sheets: calc.sheets,
+      regularSheets: calc.regularSheets,
+      foilSheets: calc.foilSheets,
+      totalCards: calc.totalCards,
+      foilCards: calc.foilCards,
+      totalPrice: calc.totalPrice
+    };
   });
 
   // 2. Upload any custom proxy images to proxyOrders/{orderId}/images/{itemId}.
@@ -382,8 +486,27 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
   return summary;
 }
 
-export async function adminSaveShopSettings({ paper, pouches, ink, pricePerSheet, ordersClosed = false, adminUid }) {
-  const clean = normalizeShopSettings({ paper, pouches, ink, pricePerSheet, ordersClosed });
+export async function adminSaveShopSettings({
+  paper,
+  pouches,
+  foilSheets = 0,
+  foilBacks = 0,
+  ink,
+  pricePerSheet,
+  foilFeePerSheet = 2,
+  ordersClosed = false,
+  adminUid
+}) {
+  const clean = normalizeShopSettings({
+    paper,
+    pouches,
+    foilSheets,
+    foilBacks,
+    ink,
+    pricePerSheet,
+    foilFeePerSheet,
+    ordersClosed
+  });
   const batch = writeBatch(db);
   batch.set(
     shopDocRef(),
@@ -399,7 +522,7 @@ export async function adminSaveShopSettings({ paper, pouches, ink, pricePerSheet
     action: 'shop_inventory',
     targetUid: null,
     targetName: 'Proxy Shop',
-    detail: `Paper ${clean.paper}, Pouches ${clean.pouches}, Ink ${clean.ink}, ${formatMoney(clean.pricePerSheet)}/sheet${clean.ordersClosed ? ', Orders PAUSED' : ''}`,
+    detail: `Paper ${clean.paper}, Pouches ${clean.pouches}, Foil ${clean.foilSheets}, Backs ${clean.foilBacks}, Ink ${clean.ink}, ${formatMoney(clean.pricePerSheet)}/sh (+${formatMoney(clean.foilFeePerSheet)} foil)${clean.ordersClosed ? ', Orders PAUSED' : ''}`,
     at: serverTimestamp()
   });
   await batch.commit();
@@ -447,11 +570,19 @@ export async function adminUpdateProxyOrder({
     });
 
     if (shouldRestockSheets && shopData) {
+      const restockFoil = Math.max(0, Math.floor(Number(order.foilSheets) || 0));
+      const restockReg =
+        order.regularSheets != null
+          ? Math.max(0, Math.floor(Number(order.regularSheets) || 0))
+          : Math.max(0, (order.sheets || 0) - restockFoil);
+      const restockPaper = restockReg + restockFoil;
       tx.set(
         shopDocRef(),
         {
-          paper: shopData.paper + order.sheets,
-          pouches: shopData.pouches + order.sheets,
+          paper: shopData.paper + restockPaper,
+          pouches: shopData.pouches + restockReg,
+          foilSheets: shopData.foilSheets + restockFoil,
+          foilBacks: shopData.foilBacks + restockFoil,
           updatedAt: serverTimestamp(),
           updatedBy: adminUid || ''
         },
@@ -486,7 +617,7 @@ export async function adminUpdateProxyOrder({
     targetName: order.username || 'Player',
     detail: isCatalog
       ? `Shop proxy order (${order.totalCards} cards) → ${ORDER_STATUS[status]?.label ?? status}${shouldRestock ? ' + restocked' : ''}`
-      : `Proxy order (${order.totalCards} cards, ${order.sheets} sh) → ${ORDER_STATUS[status]?.label ?? status}${shouldRestock ? ' + restocked' : ''}`,
+      : `Proxy order (${order.totalCards} cards, ${order.sheets} sh${order.foilSheets ? ` · ${order.foilSheets} foil` : ''}) → ${ORDER_STATUS[status]?.label ?? status}${shouldRestock ? ' + restocked' : ''}`,
     at: serverTimestamp()
   });
   await batch.commit();

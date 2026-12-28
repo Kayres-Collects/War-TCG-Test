@@ -30,7 +30,9 @@ import {
   CARDS_PER_SHEET,
   DEFAULT_SHOP_SETTINGS,
   ORDER_STATUS,
+  availableFoilSheetsFrom,
   availableSheetsFrom,
+  calculateOrderBreakdown,
   compressProxyImage,
   formatMoney,
   parseProxyList,
@@ -69,15 +71,16 @@ export default function ShopScreen({ onBack }) {
   const [zoomProxy, setZoomProxy] = useState(null);
 
   // Proxy order builder state
-  const [cart, setCart] = useState([]); // [{ itemId, kind: 'db'|'custom'|'list', cardId?, card?, dataUrl?, name, qty }]
+  const [cart, setCart] = useState([]); // [{ itemId, kind: 'db'|'custom'|'list', cardId?, card?, dataUrl?, name, qty, foilQty }]
   const [addMode, setAddMode] = useState('db'); // 'db' | 'custom' | 'list'
   const [searchText, setSearchText] = useState('');
   const deferredSearch = useDeferredValue(searchText.trim().toLowerCase());
   const [selectedDbCard, setSelectedDbCard] = useState(null);
   const [dbQty, setDbQty] = useState(1);
+  const [dbFoilQty, setDbFoilQty] = useState(0);
 
   const fileRef = useRef(null);
-  const [customDraft, setCustomDraft] = useState(null); // { dataUrl, name, qty }
+  const [customDraft, setCustomDraft] = useState(null); // { dataUrl, name, qty, foilQty }
   const [customBusy, setCustomBusy] = useState(false);
   const [customError, setCustomError] = useState('');
 
@@ -148,30 +151,48 @@ export default function ShopScreen({ onBack }) {
   const listPrice = Number((listSheets * shop.pricePerSheet).toFixed(2));
 
   const availableSheets = availableSheetsFrom(shop);
-  const maxOrderableCards = availableSheets * CARDS_PER_SHEET;
-  const totalCards = useMemo(() => cart.reduce((n, it) => n + it.qty, 0), [cart]);
-  const sheetsNeeded = sheetsForCards(totalCards);
-  const totalPrice = Number((sheetsNeeded * shop.pricePerSheet).toFixed(2));
-  const emptySlotsOnSheet = totalCards > 0 ? (CARDS_PER_SHEET - (totalCards % CARDS_PER_SHEET)) % CARDS_PER_SHEET : 0;
+  const availableFoilSheets = availableFoilSheetsFrom(shop);
+  const breakdown = useMemo(() => calculateOrderBreakdown(cart, shop), [cart, shop]);
+  const {
+    totalCards,
+    regularCards,
+    foilCards,
+    regularSheets,
+    foilSheets,
+    sheets: sheetsNeeded,
+    totalPrice,
+    emptyRegularSlots,
+    emptyFoilSlots
+  } = breakdown;
 
   const ordersClosed = shopLoaded && Boolean(shop.ordersClosed);
-  const outOfStock = shopLoaded && availableSheets <= 0;
+  const outOfStock = shopLoaded && availableSheets <= 0 && availableFoilSheets <= 0;
   const ordersBlocked = ordersClosed || outOfStock;
-  const overStock = shopLoaded && sheetsNeeded > availableSheets;
-  const listOverStock = shopLoaded && sheetsForCards(totalCards + parsedList.totalCards) > availableSheets;
+  const overPaper = shopLoaded && sheetsNeeded > shop.paper;
+  const overPouches = shopLoaded && regularSheets > shop.pouches;
+  const maxFoilMaterials = Math.min(shop.foilSheets, shop.foilBacks);
+  const overFoil = shopLoaded && foilSheets > maxFoilMaterials;
+  const overStock = overPaper || overPouches || overFoil;
+  const listOverStock =
+    shopLoaded &&
+    (sheetsForCards(regularCards + parsedList.totalCards) > shop.pouches ||
+      sheetsForCards(regularCards + parsedList.totalCards) + foilSheets > shop.paper);
   const canPlaceOrder = Boolean(shopLoaded && cart.length > 0 && !ordersBlocked && !overStock && !submitting);
   const activeOrdersCount = useMemo(
     () => myOrders.filter((o) => o.status === 'pending' || o.status === 'printing' || o.status === 'ready').length,
     [myOrders]
   );
 
-  const addDbCardToCart = (card, qty) => {
+  const addDbCardToCart = (card, qty, foilQty = 0) => {
     const cleanQty = Math.max(1, Math.min(99, qty));
+    const cleanFoil = Math.max(0, Math.min(cleanQty, foilQty));
     setCart((prev) => {
       const existing = prev.find((it) => it.kind === 'db' && it.cardId === card.id);
       if (existing) {
+        const nextQty = Math.min(99, existing.qty + cleanQty);
+        const nextFoil = Math.min(nextQty, (existing.foilQty || 0) + cleanFoil);
         return prev.map((it) =>
-          it.itemId === existing.itemId ? { ...it, qty: Math.min(99, it.qty + cleanQty) } : it
+          it.itemId === existing.itemId ? { ...it, qty: nextQty, foilQty: nextFoil } : it
         );
       }
       return [
@@ -182,12 +203,14 @@ export default function ShopScreen({ onBack }) {
           cardId: card.id,
           card,
           name: card.name,
-          qty: cleanQty
+          qty: cleanQty,
+          foilQty: cleanFoil
         }
       ];
     });
     setSelectedDbCard(null);
     setDbQty(1);
+    setDbFoilQty(0);
     setSearchText('');
     setSubmitError('');
   };
@@ -201,7 +224,7 @@ export default function ShopScreen({ onBack }) {
     try {
       const dataUrl = await compressProxyImage(file);
       const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 60) || 'Custom proxy';
-      setCustomDraft({ dataUrl, name: baseName, qty: 1 });
+      setCustomDraft({ dataUrl, name: baseName, qty: 1, foilQty: 0 });
       setAddMode('custom');
     } catch (err) {
       setCustomError(err?.message || 'Couldn’t process that image.');
@@ -214,6 +237,7 @@ export default function ShopScreen({ onBack }) {
     if (!customDraft?.dataUrl) return;
     const cleanName = customDraft.name.trim().slice(0, 80) || 'Custom proxy';
     const cleanQty = Math.max(1, Math.min(99, customDraft.qty));
+    const cleanFoil = Math.max(0, Math.min(cleanQty, customDraft.foilQty || 0));
     setCart((prev) => [
       ...prev,
       {
@@ -221,7 +245,8 @@ export default function ShopScreen({ onBack }) {
         kind: 'custom',
         dataUrl: customDraft.dataUrl,
         name: cleanName,
-        qty: cleanQty
+        qty: cleanQty,
+        foilQty: cleanFoil
       }
     ]);
     setCustomDraft(null);
@@ -247,14 +272,15 @@ export default function ShopScreen({ onBack }) {
             cardId: entry.cardId,
             card: entry.card,
             name: entry.name,
-            qty: entry.qty
+            qty: entry.qty,
+            foilQty: 0
           });
         }
       }
       return next;
     });
     setListNotice(
-      `Added ${parsedList.totalCards} ${parsedList.totalCards === 1 ? 'card' : 'cards'} (${listSheets} ${listSheets === 1 ? 'sheet' : 'sheets'}) to your order.`
+      `Added ${parsedList.totalCards} ${parsedList.totalCards === 1 ? 'card' : 'cards'} (${listSheets} ${listSheets === 1 ? 'sheet' : 'sheets'}) to your order. Toggle Foil on any card in your cart.`
     );
     setListText('');
     setSubmitError('');
@@ -275,9 +301,29 @@ export default function ShopScreen({ onBack }) {
   const updateCartQty = (itemId, delta) => {
     setCart((prev) =>
       prev
-        .map((it) => (it.itemId === itemId ? { ...it, qty: Math.min(99, it.qty + delta) } : it))
+        .map((it) => {
+          if (it.itemId !== itemId) return it;
+          const nextQty = Math.min(99, it.qty + delta);
+          return { ...it, qty: nextQty, foilQty: Math.min(it.foilQty || 0, Math.max(0, nextQty)) };
+        })
         .filter((it) => it.qty > 0)
     );
+  };
+
+  const setCartItemFoil = (itemId, nextFoil) => {
+    setCart((prev) =>
+      prev.map((it) =>
+        it.itemId === itemId ? { ...it, foilQty: Math.max(0, Math.min(it.qty, nextFoil)) } : it
+      )
+    );
+  };
+
+  const foilAllCart = () => {
+    setCart((prev) => prev.map((it) => ({ ...it, foilQty: it.qty })));
+  };
+
+  const clearFoilCart = () => {
+    setCart((prev) => prev.map((it) => ({ ...it, foilQty: 0 })));
   };
 
   const removeCartItem = (itemId) => {
@@ -376,7 +422,7 @@ export default function ShopScreen({ onBack }) {
               <div>
                 <h2 className="text-xl lg:text-2xl font-black tracking-tight text-white">War TCG Shop</h2>
                 <p className="text-xs text-zinc-400">
-                  Custom proxies · {formatMoney(shop.pricePerSheet)}/sheet (9 cards) · No payment upfront
+                  Custom proxies · {formatMoney(shop.pricePerSheet)}/sheet ({CARDS_PER_SHEET} cards) · Foil +{formatMoney(shop.foilFeePerSheet)}/foil sheet · No payment upfront
                 </p>
               </div>
             </div>
@@ -395,7 +441,7 @@ export default function ShopScreen({ onBack }) {
           ) : (
             <span className="inline-flex items-center gap-2 rounded-full bg-emerald-500/15 px-3.5 py-1.5 text-xs font-bold text-emerald-300 ring-1 ring-emerald-500/35">
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
-              In stock · {availableSheets} {availableSheets === 1 ? 'sheet' : 'sheets'} (up to {maxOrderableCards} cards)
+              In stock · {availableSheets} regular{availableFoilSheets > 0 ? ` · ${availableFoilSheets} foil` : ''}
             </span>
           )}
         </div>
@@ -446,8 +492,11 @@ export default function ShopScreen({ onBack }) {
               ) : (
                 <>
                   {placedOrder.totalCards} {placedOrder.totalCards === 1 ? 'card' : 'cards'} · {placedOrder.sheets}{' '}
-                  {placedOrder.sheets === 1 ? 'sheet' : 'sheets'} ·{' '}
-                  <span className="font-black text-emerald-300">{formatMoney(placedOrder.totalPrice)}</span> due on pickup
+                  {placedOrder.sheets === 1 ? 'sheet' : 'sheets'}
+                  {placedOrder.foilSheets > 0
+                    ? ` (${placedOrder.foilSheets} foil)`
+                    : ''}{' '}
+                  · <span className="font-black text-emerald-300">{formatMoney(placedOrder.totalPrice)}</span> due on pickup
                 </>
               )}
             </p>
@@ -803,7 +852,10 @@ export default function ShopScreen({ onBack }) {
                             <button
                               key={n}
                               type="button"
-                              onClick={() => setDbQty(n)}
+                              onClick={() => {
+                                setDbQty(n);
+                                setDbFoilQty((f) => Math.min(f, n));
+                              }}
                               className={`rounded-xl px-2.5 py-1.5 text-xs font-black ring-1 ${
                                 dbQty === n ? 'bg-white text-ink-900 ring-white' : 'bg-ink-800 text-zinc-300 ring-white/10'
                               }`}
@@ -811,11 +863,60 @@ export default function ShopScreen({ onBack }) {
                               ×{n}
                             </button>
                           ))}
-                          <QtyStepper size="sm" value={dbQty} max={99} onChange={setDbQty} />
+                          <QtyStepper
+                            size="sm"
+                            value={dbQty}
+                            max={99}
+                            onChange={(v) => {
+                              setDbQty(v);
+                              setDbFoilQty((f) => Math.min(f, v));
+                            }}
+                          />
                         </div>
                       </div>
-                      <PrimaryButton type="button" disabled={ordersBlocked} onClick={() => addDbCardToCart(selectedDbCard, dbQty)}>
-                        Add {dbQty} to proxy order
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-ink-850/90 px-3 py-2.5 ring-1 ring-amber-400/20">
+                        <div>
+                          <span className="flex items-center gap-1.5 text-xs font-black text-amber-200">
+                            <Sparkles className="h-3.5 w-3.5 text-amber-300" /> Add Foiling
+                          </span>
+                          <p className="text-[11px] text-zinc-500">
+                            +{formatMoney(shop.foilFeePerSheet)}/foil sheet (separate {CARDS_PER_SHEET}-card foil sheet)
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setDbFoilQty(0)}
+                            className={`rounded-lg px-2 py-1 text-[11px] font-black ring-1 ${
+                              dbFoilQty === 0
+                                ? 'bg-white text-ink-900 ring-white'
+                                : 'bg-ink-800 text-zinc-400 ring-white/10'
+                            }`}
+                          >
+                            None
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDbFoilQty(dbQty)}
+                            className={`rounded-lg px-2 py-1 text-[11px] font-black ring-1 ${
+                              dbFoilQty === dbQty
+                                ? 'bg-amber-400 text-ink-950 ring-amber-300'
+                                : 'bg-ink-800 text-amber-200 ring-amber-400/25'
+                            }`}
+                          >
+                            {dbQty === 1 ? 'Foil' : `All (${dbQty})`}
+                          </button>
+                          {dbQty > 1 && (
+                            <QtyStepper size="sm" value={dbFoilQty} min={0} max={dbQty} onChange={setDbFoilQty} />
+                          )}
+                        </div>
+                      </div>
+                      <PrimaryButton
+                        type="button"
+                        disabled={ordersBlocked}
+                        onClick={() => addDbCardToCart(selectedDbCard, dbQty, dbFoilQty)}
+                      >
+                        Add {dbQty} to proxy order{dbFoilQty > 0 ? ` (${dbFoilQty} foil)` : ''}
                       </PrimaryButton>
                     </div>
                   ) : (
@@ -935,7 +1036,7 @@ export default function ShopScreen({ onBack }) {
                             <button
                               key={n}
                               type="button"
-                              onClick={() => setCustomDraft((d) => ({ ...d, qty: n }))}
+                              onClick={() => setCustomDraft((d) => ({ ...d, qty: n, foilQty: Math.min(d.foilQty || 0, n) }))}
                               className={`rounded-xl px-2.5 py-1.5 text-xs font-black ring-1 ${
                                 customDraft.qty === n ? 'bg-white text-ink-900 ring-white' : 'bg-ink-800 text-zinc-300 ring-white/10'
                               }`}
@@ -947,13 +1048,57 @@ export default function ShopScreen({ onBack }) {
                             size="sm"
                             value={customDraft.qty}
                             max={99}
-                            onChange={(v) => setCustomDraft((d) => ({ ...d, qty: v }))}
+                            onChange={(v) => setCustomDraft((d) => ({ ...d, qty: v, foilQty: Math.min(d.foilQty || 0, v) }))}
                           />
                         </div>
                       </div>
 
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-ink-850/90 px-3 py-2.5 ring-1 ring-amber-400/20">
+                        <div>
+                          <span className="flex items-center gap-1.5 text-xs font-black text-amber-200">
+                            <Sparkles className="h-3.5 w-3.5 text-amber-300" /> Add Foiling
+                          </span>
+                          <p className="text-[11px] text-zinc-500">
+                            +{formatMoney(shop.foilFeePerSheet)}/foil sheet (separate {CARDS_PER_SHEET}-card foil sheet)
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setCustomDraft((d) => ({ ...d, foilQty: 0 }))}
+                            className={`rounded-lg px-2 py-1 text-[11px] font-black ring-1 ${
+                              (customDraft.foilQty || 0) === 0
+                                ? 'bg-white text-ink-900 ring-white'
+                                : 'bg-ink-800 text-zinc-400 ring-white/10'
+                            }`}
+                          >
+                            None
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCustomDraft((d) => ({ ...d, foilQty: d.qty }))}
+                            className={`rounded-lg px-2 py-1 text-[11px] font-black ring-1 ${
+                              (customDraft.foilQty || 0) === customDraft.qty
+                                ? 'bg-amber-400 text-ink-950 ring-amber-300'
+                                : 'bg-ink-800 text-amber-200 ring-amber-400/25'
+                            }`}
+                          >
+                            {customDraft.qty === 1 ? 'Foil' : `All (${customDraft.qty})`}
+                          </button>
+                          {customDraft.qty > 1 && (
+                            <QtyStepper
+                              size="sm"
+                              value={customDraft.foilQty || 0}
+                              min={0}
+                              max={customDraft.qty}
+                              onChange={(v) => setCustomDraft((d) => ({ ...d, foilQty: v }))}
+                            />
+                          )}
+                        </div>
+                      </div>
+
                       <PrimaryButton type="button" disabled={ordersBlocked} onClick={addCustomDraftToCart}>
-                        Add {customDraft.qty} to proxy order
+                        Add {customDraft.qty} to proxy order{(customDraft.foilQty || 0) > 0 ? ` (${customDraft.foilQty} foil)` : ''}
                       </PrimaryButton>
                     </div>
                   ) : (
@@ -1102,19 +1247,39 @@ export default function ShopScreen({ onBack }) {
 
             {/* Right Column (Sticky on Desktop): Proxy Order Summary & Checkout */}
             <aside className="space-y-3 rounded-3xl bg-ink-850 p-4 lg:sticky lg:top-24 lg:p-5 ring-1 ring-white/10">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h3 className="text-base font-black text-white">
                   Your Proxy Order{' '}
                   {totalCards > 0 && <span className="text-sm font-bold text-zinc-400">({totalCards})</span>}
                 </h3>
                 {cart.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setCart([])}
-                    className="text-xs font-bold text-zinc-500 hover:text-blood-300"
-                  >
-                    Clear
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {foilCards < totalCards && availableFoilSheets > 0 && (
+                      <button
+                        type="button"
+                        onClick={foilAllCart}
+                        className="inline-flex items-center gap-1 rounded-lg bg-amber-400/15 px-2 py-1 text-[11px] font-black text-amber-200 ring-1 ring-amber-400/35 hover:bg-amber-400/25"
+                      >
+                        <Sparkles className="h-3 w-3" /> Foil all
+                      </button>
+                    )}
+                    {foilCards > 0 && (
+                      <button
+                        type="button"
+                        onClick={clearFoilCart}
+                        className="text-[11px] font-bold text-amber-300/80 hover:text-amber-200"
+                      >
+                        Clear foil
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCart([])}
+                      className="text-xs font-bold text-zinc-500 hover:text-blood-300"
+                    >
+                      Clear
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -1123,101 +1288,195 @@ export default function ShopScreen({ onBack }) {
                   <Layers className="mx-auto h-8 w-8 text-zinc-600" />
                   <p className="mt-2 text-sm font-bold text-zinc-300">No cards added yet</p>
                   <p className="mt-1 text-xs text-zinc-500">
-                    Every {CARDS_PER_SHEET} cards fills 1 sheet ({formatMoney(shop.pricePerSheet)}). Search the database, upload custom art, or paste a decklist to begin.
+                    Every {CARDS_PER_SHEET} cards fills 1 sheet ({formatMoney(shop.pricePerSheet)}). Optional foiling is +{formatMoney(shop.foilFeePerSheet)} per separate {CARDS_PER_SHEET}-card foil sheet.
                   </p>
                 </div>
               ) : (
                 <>
                   <ul className="max-h-72 space-y-2 overflow-y-auto overscroll-contain pr-0.5">
-                    {cart.map((it) => (
-                      <li
-                        key={it.itemId}
-                        className="flex items-center gap-2.5 rounded-2xl bg-ink-900/90 p-2 ring-1 ring-white/10"
-                      >
-                        {it.kind === 'custom' ? (
-                          <img
-                            src={it.dataUrl}
-                            alt={it.name}
-                            className="aspect-[63/88] w-10 shrink-0 rounded-lg bg-black object-cover ring-1 ring-white/15"
-                          />
-                        ) : it.card ? (
-                          <div className="relative aspect-[63/88] w-10 shrink-0 overflow-hidden rounded-lg ring-1 ring-white/15">
-                            <CardImage card={it.card} className="absolute inset-0" />
-                          </div>
-                        ) : (
-                          <div className="grid aspect-[63/88] w-10 shrink-0 place-items-center rounded-lg bg-ink-800 text-amber-300 ring-1 ring-white/15">
-                            <FileText className="h-4 w-4" />
-                          </div>
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-bold text-white">{it.name}</p>
-                          <p className="mt-0.5 flex items-center gap-1 text-[10px]">
+                    {cart.map((it) => {
+                      const foilQty = Math.max(0, Math.min(it.qty, it.foilQty || 0));
+                      return (
+                        <li
+                          key={it.itemId}
+                          className={`space-y-2 rounded-2xl bg-ink-900/90 p-2 ring-1 ${
+                            foilQty > 0 ? 'ring-amber-400/35' : 'ring-white/10'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5">
                             {it.kind === 'custom' ? (
-                              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-bold text-sky-300">Custom</span>
-                            ) : it.kind === 'list' ? (
-                              <>
-                                {it.cardId && <span className="font-mono font-bold text-blood-400">{it.cardId.split('_')[0]}</span>}
-                                <span className="rounded bg-amber-400/15 px-1.5 py-0.5 font-bold text-amber-300">List</span>
-                              </>
+                              <img
+                                src={it.dataUrl}
+                                alt={it.name}
+                                className="aspect-[63/88] w-10 shrink-0 rounded-lg bg-black object-cover ring-1 ring-white/15"
+                              />
+                            ) : it.card ? (
+                              <div className="relative aspect-[63/88] w-10 shrink-0 overflow-hidden rounded-lg ring-1 ring-white/15">
+                                <CardImage card={it.card} className="absolute inset-0" />
+                              </div>
                             ) : (
-                              <span className="font-bold text-blood-400">{it.cardId?.split('_')[0]}</span>
+                              <div className="grid aspect-[63/88] w-10 shrink-0 place-items-center rounded-lg bg-ink-800 text-amber-300 ring-1 ring-white/15">
+                                <FileText className="h-4 w-4" />
+                              </div>
                             )}
-                          </p>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => updateCartQty(it.itemId, -1)}
-                            aria-label="Decrease copies"
-                            className="grid h-7 w-7 place-items-center rounded-lg bg-ink-800 text-zinc-300 ring-1 ring-white/10 active:scale-95"
-                          >
-                            {it.qty === 1 ? <Trash2 className="h-3.5 w-3.5 text-blood-300" /> : <Minus className="h-3.5 w-3.5" />}
-                          </button>
-                          <span className="w-5 text-center text-xs font-black tabular-nums">{it.qty}</span>
-                          <button
-                            type="button"
-                            onClick={() => updateCartQty(it.itemId, 1)}
-                            aria-label="Increase copies"
-                            className="grid h-7 w-7 place-items-center rounded-lg bg-ink-800 text-white ring-1 ring-white/10 active:scale-95"
-                          >
-                            <Plus className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => removeCartItem(it.itemId)}
-                            aria-label={`Remove ${it.name}`}
-                            className="grid h-7 w-7 place-items-center rounded-lg text-zinc-500 hover:bg-white/5 hover:text-blood-300"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </li>
-                    ))}
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-bold text-white">{it.name}</p>
+                              <p className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]">
+                                {it.kind === 'custom' ? (
+                                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-bold text-sky-300">Custom</span>
+                                ) : it.kind === 'list' ? (
+                                  <>
+                                    {it.cardId && <span className="font-mono font-bold text-blood-400">{it.cardId.split('_')[0]}</span>}
+                                    <span className="rounded bg-amber-400/15 px-1.5 py-0.5 font-bold text-amber-300">List</span>
+                                  </>
+                                ) : (
+                                  <span className="font-bold text-blood-400">{it.cardId?.split('_')[0]}</span>
+                                )}
+                              </p>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => updateCartQty(it.itemId, -1)}
+                                aria-label="Decrease copies"
+                                className="grid h-7 w-7 place-items-center rounded-lg bg-ink-800 text-zinc-300 ring-1 ring-white/10 active:scale-95"
+                              >
+                                {it.qty === 1 ? <Trash2 className="h-3.5 w-3.5 text-blood-300" /> : <Minus className="h-3.5 w-3.5" />}
+                              </button>
+                              <span className="w-5 text-center text-xs font-black tabular-nums">{it.qty}</span>
+                              <button
+                                type="button"
+                                onClick={() => updateCartQty(it.itemId, 1)}
+                                aria-label="Increase copies"
+                                className="grid h-7 w-7 place-items-center rounded-lg bg-ink-800 text-white ring-1 ring-white/10 active:scale-95"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => removeCartItem(it.itemId)}
+                                aria-label={`Remove ${it.name}`}
+                                className="grid h-7 w-7 place-items-center rounded-lg text-zinc-500 hover:bg-white/5 hover:text-blood-300"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Per-card Foiling Control */}
+                          <div className="flex items-center justify-between gap-2 border-t border-white/5 pt-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setCartItemFoil(it.itemId, foilQty > 0 ? 0 : it.qty)}
+                              className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-black ring-1 transition ${
+                                foilQty > 0
+                                  ? 'bg-amber-400/20 text-amber-200 ring-amber-400/45'
+                                  : 'bg-ink-850 text-zinc-400 ring-white/10 hover:text-amber-200'
+                              }`}
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              {it.qty === 1
+                                ? foilQty > 0
+                                  ? 'Foiled'
+                                  : 'Add Foil'
+                                : foilQty === 0
+                                  ? 'Foil: 0'
+                                  : foilQty === it.qty
+                                    ? `Foil: All (${it.qty})`
+                                    : `Foil: ${foilQty}/${it.qty}`}
+                            </button>
+                            {it.qty > 1 && (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={foilQty <= 0}
+                                  onClick={() => setCartItemFoil(it.itemId, foilQty - 1)}
+                                  aria-label={`Decrease foiled copies of ${it.name}`}
+                                  className="grid h-6 w-6 place-items-center rounded-md bg-ink-800 text-zinc-300 ring-1 ring-white/10 active:scale-95 disabled:opacity-30"
+                                >
+                                  <Minus className="h-3 w-3" />
+                                </button>
+                                <span className="w-7 text-center text-[11px] font-black tabular-nums text-amber-200">
+                                  {foilQty}/{it.qty}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={foilQty >= it.qty}
+                                  onClick={() => setCartItemFoil(it.itemId, foilQty + 1)}
+                                  aria-label={`Increase foiled copies of ${it.name}`}
+                                  className="grid h-6 w-6 place-items-center rounded-md bg-ink-800 text-amber-200 ring-1 ring-amber-400/25 active:scale-95 disabled:opacity-30"
+                                >
+                                  <Plus className="h-3 w-3" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
                   </ul>
 
                   {/* Sheet & Price Breakdown */}
                   <div className="space-y-2 rounded-2xl bg-ink-900/90 p-3.5 ring-1 ring-white/10">
-                    <div className="flex items-center justify-between text-xs text-zinc-400">
-                      <span>
-                        {sheetsNeeded} {sheetsNeeded === 1 ? 'sheet' : 'sheets'} × {formatMoney(shop.pricePerSheet)}
+                    <div className="space-y-1 text-xs">
+                      {regularSheets > 0 && (
+                        <div className="flex items-center justify-between text-zinc-400">
+                          <span>
+                            {regularSheets} regular {regularSheets === 1 ? 'sheet' : 'sheets'} ({regularCards}{' '}
+                            {regularCards === 1 ? 'card' : 'cards'}) × {formatMoney(shop.pricePerSheet)}
+                          </span>
+                          <span className="font-bold text-zinc-200 tabular-nums">
+                            {formatMoney(regularSheets * shop.pricePerSheet)}
+                          </span>
+                        </div>
+                      )}
+                      {foilSheets > 0 && (
+                        <div className="flex items-center justify-between text-amber-200/90">
+                          <span className="flex items-center gap-1">
+                            <Sparkles className="h-3 w-3 text-amber-300" />
+                            {foilSheets} foil {foilSheets === 1 ? 'sheet' : 'sheets'} ({foilCards}{' '}
+                            {foilCards === 1 ? 'card' : 'cards'}) × {formatMoney(shop.pricePerSheet + shop.foilFeePerSheet)}
+                          </span>
+                          <span className="font-bold text-amber-200 tabular-nums">
+                            {formatMoney(foilSheets * (shop.pricePerSheet + shop.foilFeePerSheet))}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between border-t border-white/5 pt-2 text-xs text-zinc-300">
+                      <span className="font-bold">
+                        Total · {sheetsNeeded} {sheetsNeeded === 1 ? 'sheet' : 'sheets'}
                       </span>
                       <span className="text-lg font-black text-white tabular-nums">{formatMoney(totalPrice)}</span>
                     </div>
-                    {emptySlotsOnSheet > 0 && !overStock && !ordersBlocked && (
+                    {emptyRegularSlots > 0 && !overStock && !ordersBlocked && (
                       <p className="text-[11px] font-semibold text-emerald-300/90">
-                        {emptySlotsOnSheet} open {emptySlotsOnSheet === 1 ? 'slot' : 'slots'} left on sheet {sheetsNeeded} — add up
-                        to {emptySlotsOnSheet} more for the same {formatMoney(totalPrice)}!
+                        {emptyRegularSlots} open {emptyRegularSlots === 1 ? 'slot' : 'slots'} on regular sheet — add up to{' '}
+                        {emptyRegularSlots} more non-foil {emptyRegularSlots === 1 ? 'card' : 'cards'} for the same price!
                       </p>
                     )}
-                    <p className="text-[11px] text-zinc-500">Pay on pickup · no payment required upfront.</p>
+                    {emptyFoilSlots > 0 && !overStock && !ordersBlocked && (
+                      <p className="text-[11px] font-semibold text-amber-300/90">
+                        {emptyFoilSlots} open {emptyFoilSlots === 1 ? 'slot' : 'slots'} on foil sheet — foil up to{' '}
+                        {emptyFoilSlots} more {emptyFoilSlots === 1 ? 'card' : 'cards'} for no extra foil sheet!
+                      </p>
+                    )}
+                    <p className="text-[11px] text-zinc-500">
+                      Foil cards print on separate {CARDS_PER_SHEET}-card foil sheets (+{formatMoney(shop.foilFeePerSheet)}/sheet). Pay on pickup.
+                    </p>
                   </div>
 
                   {overStock && !ordersBlocked && (
                     <div className="flex items-start gap-2 rounded-2xl bg-amber-400/15 p-3 text-xs font-semibold text-amber-200 ring-1 ring-amber-400/40">
                       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
                       <span>
-                        Not enough stock for {sheetsNeeded} sheets. Only {availableSheets}{' '}
-                        {availableSheets === 1 ? 'sheet' : 'sheets'} (up to {maxOrderableCards} cards) available right now.
+                        {overFoil
+                          ? maxFoilMaterials <= 0
+                            ? 'Foil sheets are currently out of stock. Uncheck Foil on your cards to order regular sheets.'
+                            : `Not enough foil materials for ${foilSheets} foil ${foilSheets === 1 ? 'sheet' : 'sheets'}. Only ${maxFoilMaterials} foil ${maxFoilMaterials === 1 ? 'sheet' : 'sheets'} available right now.`
+                          : overPouches
+                            ? `Not enough pouches for ${regularSheets} regular ${regularSheets === 1 ? 'sheet' : 'sheets'}. Only ${shop.pouches} ${shop.pouches === 1 ? 'pouch' : 'pouches'} available right now.`
+                            : `Not enough paper for ${sheetsNeeded} total ${sheetsNeeded === 1 ? 'sheet' : 'sheets'}. Only ${shop.paper} paper available right now.`}
                       </span>
                     </div>
                   )}
@@ -1240,7 +1499,11 @@ export default function ShopScreen({ onBack }) {
                       : outOfStock
                         ? 'Out of stock'
                         : overStock
-                          ? `Exceeds stock (${availableSheets} ${availableSheets === 1 ? 'sheet' : 'sheets'} max)`
+                          ? overFoil
+                            ? `Exceeds foil stock (${maxFoilMaterials} max)`
+                            : overPouches
+                              ? `Exceeds regular stock (${shop.pouches} max)`
+                              : `Exceeds paper stock (${shop.paper} max)`
                           : `Finish & place order · ${formatMoney(totalPrice)}`}
                   </PrimaryButton>
                 </>
@@ -1281,6 +1544,11 @@ export default function ShopScreen({ onBack }) {
                               <Sparkles className="h-2.5 w-2.5" /> Shop Proxy
                             </span>
                           )}
+                          {!isCatalogOrder && o.foilSheets > 0 && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/15 px-2 py-0.5 text-[10px] font-black text-amber-200 ring-1 ring-amber-400/35">
+                              <Sparkles className="h-2.5 w-2.5" /> {o.foilSheets} Foil {o.foilSheets === 1 ? 'Sheet' : 'Sheets'}
+                            </span>
+                          )}
                           <span className="text-[11px] text-zinc-500">{timeAgo(o.createdMs)}</span>
                         </div>
                         <p className="mt-1 text-base font-black text-white">
@@ -1314,6 +1582,12 @@ export default function ShopScreen({ onBack }) {
                             <span className="truncate">
                               <span className="font-black text-blood-400">×{it.qty}</span>{' '}
                               {dbCard?.name || it.name}
+                              {it.foilQty > 0 && (
+                                <span className="ml-1.5 inline-flex items-center gap-0.5 rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-black text-amber-200 ring-1 ring-amber-400/35">
+                                  <Sparkles className="h-2.5 w-2.5" />
+                                  {it.foilQty >= it.qty ? 'Foil' : `${it.foilQty}/${it.qty} Foil`}
+                                </span>
+                              )}
                               {it.kind === 'catalog' ? (
                                 <span className="ml-1 text-[10px] font-bold text-violet-300">
                                   ({formatMoney(it.unitPrice)} ea)

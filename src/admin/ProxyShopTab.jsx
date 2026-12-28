@@ -35,6 +35,7 @@ import {
   adminSaveShopSettings,
   adminUpdateProxyOrder,
   adminUpdateShopProxy,
+  availableFoilSheetsFrom,
   availableSheetsFrom,
   compressProxyImage,
   fetchOrderImages,
@@ -193,9 +194,16 @@ function ProxyOrderCard({ order, index, shopProxyMap, adminUid, onSelectUid }) {
                 <Sparkles className="h-2.5 w-2.5" /> Shop Proxy · {order.totalCards} {order.totalCards === 1 ? 'card' : 'cards'}
               </span>
             ) : (
-              <span className="rounded-full bg-ink-800 px-2 py-0.5 text-[10px] font-bold text-zinc-300 ring-1 ring-white/10 tabular-nums">
-                {order.sheets} {order.sheets === 1 ? 'sheet' : 'sheets'} · {order.totalCards} cards
-              </span>
+              <>
+                <span className="rounded-full bg-ink-800 px-2 py-0.5 text-[10px] font-bold text-zinc-300 ring-1 ring-white/10 tabular-nums">
+                  {order.sheets} {order.sheets === 1 ? 'sheet' : 'sheets'} · {order.totalCards} cards
+                </span>
+                {order.foilSheets > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/15 px-2 py-0.5 text-[10px] font-black text-amber-200 ring-1 ring-amber-400/35 tabular-nums">
+                    <Sparkles className="h-2.5 w-2.5" /> {order.foilSheets} foil {order.foilSheets === 1 ? 'sheet' : 'sheets'} ({order.foilCards} {order.foilCards === 1 ? 'card' : 'cards'})
+                  </span>
+                )}
+              </>
             )}
             {hasPastedList && (
               <span className="rounded-full bg-amber-400/15 px-2 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-amber-400/30">
@@ -330,6 +338,12 @@ function ProxyOrderCard({ order, index, shopProxyMap, adminUid, onSelectUid }) {
                       <span className="rounded bg-blood-500/20 px-1.5 py-0.5 font-black text-blood-300 tabular-nums">
                         ×{it.qty}
                       </span>
+                      {it.foilQty > 0 && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-black text-amber-200 ring-1 ring-amber-400/35 tabular-nums">
+                          <Sparkles className="h-2.5 w-2.5" />
+                          {it.foilQty >= it.qty ? 'Foil' : `${it.foilQty}/${it.qty} Foil`}
+                        </span>
+                      )}
                       {it.kind === 'catalog' ? (
                         <>
                           <span className="font-bold text-violet-300">Shop proxy</span>
@@ -439,7 +453,9 @@ function ProxyOrderCard({ order, index, shopProxyMap, adminUid, onSelectUid }) {
                 <RotateCcw className="h-3 w-3" />
                 {isCatalog
                   ? `Restock +${order.totalCards} custom ${order.totalCards === 1 ? 'proxy' : 'proxies'}`
-                  : `Restock +${order.sheets} paper & pouches`}
+                  : order.foilSheets > 0
+                    ? `Restock +${order.sheets} paper, +${order.regularSheets ?? Math.max(0, (order.sheets || 0) - order.foilSheets)} pouches, +${order.foilSheets} foil & backs`
+                    : `Restock +${order.sheets} paper & pouches`}
               </label>
             )}
           </div>
@@ -937,36 +953,50 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
 
   const paper = draft?.paper ?? shop.paper;
   const pouches = draft?.pouches ?? shop.pouches;
+  const foilSheets = draft?.foilSheets ?? shop.foilSheets ?? 0;
+  const foilBacks = draft?.foilBacks ?? shop.foilBacks ?? 0;
   const ink = draft?.ink ?? shop.ink;
   const priceStr = draft?.priceStr ?? String(shop.pricePerSheet);
+  const foilFeeStr = draft?.foilFeeStr ?? String(shop.foilFeePerSheet ?? 2);
   const ordersClosed = draft?.ordersClosed ?? Boolean(shop.ordersClosed);
 
   const patchDraft = (patch) =>
     setDraft((prev) => ({
       paper: prev?.paper ?? shop.paper,
       pouches: prev?.pouches ?? shop.pouches,
+      foilSheets: prev?.foilSheets ?? shop.foilSheets ?? 0,
+      foilBacks: prev?.foilBacks ?? shop.foilBacks ?? 0,
       ink: prev?.ink ?? shop.ink,
       priceStr: prev?.priceStr ?? String(shop.pricePerSheet),
+      foilFeeStr: prev?.foilFeeStr ?? String(shop.foilFeePerSheet ?? 2),
       ordersClosed: prev?.ordersClosed ?? Boolean(shop.ordersClosed),
       ...patch
     }));
 
   const setPaper = (v) => patchDraft({ paper: v });
   const setPouches = (v) => patchDraft({ pouches: v });
+  const setFoilSheets = (v) => patchDraft({ foilSheets: v });
+  const setFoilBacks = (v) => patchDraft({ foilBacks: v });
   const setInk = (v) => patchDraft({ ink: v });
   const setPriceStr = (v) => patchDraft({ priceStr: v });
+  const setFoilFeeStr = (v) => patchDraft({ foilFeeStr: v });
   const setOrdersClosed = (v) => patchDraft({ ordersClosed: Boolean(v) });
 
   const parsedPrice = Math.max(0, Number.isFinite(parseFloat(priceStr)) ? parseFloat(priceStr) : 0);
+  const parsedFoilFee = Math.max(0, Number.isFinite(parseFloat(foilFeeStr)) ? parseFloat(foilFeeStr) : 0);
   const invDirty =
     !shop.exists ||
     paper !== shop.paper ||
     pouches !== shop.pouches ||
+    foilSheets !== (shop.foilSheets ?? 0) ||
+    foilBacks !== (shop.foilBacks ?? 0) ||
     ink !== shop.ink ||
     ordersClosed !== Boolean(shop.ordersClosed) ||
-    Number(parsedPrice.toFixed(2)) !== shop.pricePerSheet;
+    Number(parsedPrice.toFixed(2)) !== shop.pricePerSheet ||
+    Number(parsedFoilFee.toFixed(2)) !== (shop.foilFeePerSheet ?? 2);
 
   const availSheets = availableSheetsFrom({ paper, pouches });
+  const availFoilSheets = availableFoilSheetsFrom({ paper, foilSheets, foilBacks });
 
   const saveInventory = async () => {
     setSavingInv(true);
@@ -975,8 +1005,11 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
       await adminSaveShopSettings({
         paper,
         pouches,
+        foilSheets,
+        foilBacks,
         ink,
         pricePerSheet: parsedPrice,
+        foilFeePerSheet: parsedFoilFee,
         ordersClosed,
         adminUid
       });
@@ -1007,7 +1040,7 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
             <div>
               <h2 className="text-lg font-black">Proxy Materials & Pricing</h2>
               <p className="text-xs text-zinc-400">
-                1 Paper + 1 Pouch = 1 sheet (up to {CARDS_PER_SHEET} cards). Orders auto-deduct stock when placed.
+                1 Paper + 1 Pouch = 1 regular sheet · 1 Paper + 1 Foil Sheet + 1 Non-Foil Back = 1 foil sheet (up to {CARDS_PER_SHEET} cards/sheet).
               </p>
             </div>
           </div>
@@ -1016,25 +1049,24 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
             className={`rounded-full px-3 py-1 text-xs font-black ring-1 ${
               ordersClosed
                 ? 'bg-amber-400/15 text-amber-200 ring-amber-400/40'
-                : availSheets > 0
+                : availSheets > 0 || availFoilSheets > 0
                   ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/35'
                   : 'bg-blood-500/15 text-blood-300 ring-blood-500/35'
             }`}
           >
             {ordersClosed
-              ? `Orders paused · ${availSheets} ${availSheets === 1 ? 'sheet' : 'sheets'} in stock`
-              : availSheets > 0
-                ? `In stock: ${availSheets} ${availSheets === 1 ? 'sheet' : 'sheets'} (${availSheets * CARDS_PER_SHEET} cards)`
+              ? `Orders paused · ${availSheets} reg · ${availFoilSheets} foil`
+              : availSheets > 0 || availFoilSheets > 0
+                ? `In stock: ${availSheets} regular · ${availFoilSheets} foil`
                 : 'Out of stock'}
           </div>
         </div>
 
-        {availSheets === 0 && !ordersClosed && (
+        {availSheets === 0 && availFoilSheets === 0 && !ordersClosed && (
           <div className="flex items-start gap-2 rounded-2xl bg-blood-500/10 p-3 text-xs text-blood-300 ring-1 ring-blood-500/30">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
-              Shop is currently blocked from taking orders because Paper or Pouches is at 0. Add stock below and save to open
-              orders.
+              Shop is currently blocked from taking orders because current materials can’t make a full regular or foil sheet. Add stock below and save to open orders.
             </span>
           </div>
         )}
@@ -1066,27 +1098,41 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
           <MaterialCounter
             icon={FileText}
             label="Paper"
-            sublabel="1 sheet per 9 cards"
+            sublabel={`1 sheet per ${CARDS_PER_SHEET} cards (all)`}
             value={paper}
             onChange={setPaper}
           />
           <MaterialCounter
             icon={Package}
             label="Pouches"
-            sublabel="1 pouch per 9 cards"
+            sublabel={`1 pouch per ${CARDS_PER_SHEET} non-foil`}
             value={pouches}
             onChange={setPouches}
           />
+          <MaterialCounter
+            icon={Sparkles}
+            label="Foil Sheets"
+            sublabel={`1 foil per ${CARDS_PER_SHEET} foiled`}
+            value={foilSheets}
+            onChange={setFoilSheets}
+          />
+          <MaterialCounter
+            icon={Layers}
+            label="Non-Foil Backs"
+            sublabel={`1 back per ${CARDS_PER_SHEET} foiled`}
+            value={foilBacks}
+            onChange={setFoilBacks}
+          />
         </div>
 
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="grid gap-3 md:grid-cols-3">
           {/* Ink Level (High / Medium / Low — informational only) */}
           <div className="rounded-2xl bg-ink-900/90 p-3.5 ring-1 ring-white/10">
             <div className="mb-2 flex items-center justify-between">
               <span className="flex items-center gap-1.5 text-sm font-black text-white">
                 <Droplets className="h-4 w-4 text-sky-400" /> Ink level
               </span>
-              <span className="text-[11px] text-zinc-500">Tracking only · doesn’t block orders</span>
+              <span className="text-[11px] text-zinc-500">Tracking only</span>
             </div>
             <div className="grid grid-cols-3 gap-1.5">
               {INK_LEVELS.map((lvl) => (
@@ -1104,13 +1150,15 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
             </div>
           </div>
 
-          {/* Price per Sheet */}
+          {/* Base Price per Sheet */}
           <div className="rounded-2xl bg-ink-900/90 p-3.5 ring-1 ring-white/10">
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2 flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-sm font-black text-white">
-                <Layers className="h-4 w-4 text-emerald-400" /> Price per sheet (USD)
+                <Layers className="h-4 w-4 text-emerald-400" /> Price / sheet
               </span>
-              <span className="text-[11px] text-zinc-500">9 cards = {formatMoney(parsedPrice)}, 10 = {formatMoney(parsedPrice * 2)}</span>
+              <span className="text-[11px] text-zinc-500">
+                {CARDS_PER_SHEET} = {formatMoney(parsedPrice)}, {CARDS_PER_SHEET + 1} = {formatMoney(parsedPrice * 2)}
+              </span>
             </div>
             <div className="relative">
               <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-black text-zinc-400">
@@ -1124,6 +1172,32 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
                 onChange={(e) => setPriceStr(e.target.value)}
                 aria-label="Price per sheet in dollars"
                 className="w-full rounded-xl bg-ink-800 py-2 pl-8 pr-4 text-base font-black tabular-nums text-white ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-blood-500/70"
+              />
+            </div>
+          </div>
+
+          {/* Added Foil Fee per Sheet */}
+          <div className="rounded-2xl bg-ink-900/90 p-3.5 ring-1 ring-amber-400/20">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-sm font-black text-white">
+                <Sparkles className="h-4 w-4 text-amber-300" /> Foil fee / sheet
+              </span>
+              <span className="text-[11px] text-amber-300/80">
+                Foil sheet = {formatMoney(parsedPrice + parsedFoilFee)}
+              </span>
+            </div>
+            <div className="relative">
+              <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-black text-amber-300/80">
+                +$
+              </span>
+              <input
+                type="number"
+                min={0}
+                step="0.50"
+                value={foilFeeStr}
+                onChange={(e) => setFoilFeeStr(e.target.value)}
+                aria-label="Added foil fee per foil sheet in dollars"
+                className="w-full rounded-xl bg-ink-800 py-2 pl-9 pr-4 text-base font-black tabular-nums text-white ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-amber-400/70"
               />
             </div>
           </div>

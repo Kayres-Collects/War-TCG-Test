@@ -931,26 +931,37 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time;
     }
 
-    // shop/proxy → proxy shop materials (paper, pouches, ink) and per-sheet pricing.
-    // Non-admins can only decrement paper & pouches atomically when creating a valid proxyOrder.
+    // shop/proxy → proxy shop materials (paper, pouches, foilSheets, foilBacks, ink) and per-sheet pricing.
+    // Non-admins can only decrement paper, pouches, foilSheets, & foilBacks atomically when creating a valid proxyOrder.
     match /shop/proxy {
       function validOrderDeduction() {
         let oid = request.resource.data.lastOrderId;
         let orderPath = /databases/$(database)/documents/proxyOrders/$(oid);
         let orderAfter = getAfter(orderPath).data;
+        let prevFoil = ('foilSheets' in resource.data) ? resource.data.foilSheets : 0;
+        let prevBacks = ('foilBacks' in resource.data) ? resource.data.foilBacks : 0;
         return signedIn()
           && notBanned()
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paper', 'pouches', 'lastOrderId', 'updatedAt'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paper', 'pouches', 'foilSheets', 'foilBacks', 'lastOrderId', 'updatedAt'])
           && oid is string
           && !exists(orderPath)
           && existsAfter(orderPath)
           && orderAfter.uid == request.auth.uid
           && orderAfter.sheets is int
           && orderAfter.sheets >= 1
+          && orderAfter.regularSheets is int
+          && orderAfter.regularSheets >= 0
+          && orderAfter.foilSheets is int
+          && orderAfter.foilSheets >= 0
+          && orderAfter.sheets == orderAfter.regularSheets + orderAfter.foilSheets
           && request.resource.data.paper == resource.data.paper - orderAfter.sheets
-          && request.resource.data.pouches == resource.data.pouches - orderAfter.sheets
+          && request.resource.data.pouches == resource.data.pouches - orderAfter.regularSheets
+          && request.resource.data.foilSheets == prevFoil - orderAfter.foilSheets
+          && request.resource.data.foilBacks == prevBacks - orderAfter.foilSheets
           && request.resource.data.paper >= 0
           && request.resource.data.pouches >= 0
+          && request.resource.data.foilSheets >= 0
+          && request.resource.data.foilBacks >= 0
           && request.resource.data.updatedAt == request.time;
       }
       allow read: if signedIn();
@@ -993,11 +1004,17 @@ service cloud.firestore {
         let d = request.resource.data;
         let shopBefore = get(shopPath()).data;
         let shopAfter = getAfter(shopPath()).data;
+        let prevFoil = ('foilSheets' in shopBefore) ? shopBefore.foilSheets : 0;
+        let prevBacks = ('foilBacks' in shopBefore) ? shopBefore.foilBacks : 0;
+        let expectedFoilFee = ('foilFeePerSheet' in shopBefore) ? shopBefore.foilFeePerSheet : 2;
+        let expectedRegSheets = d.regularCards > 0 ? math.floor((d.regularCards + 6) / 7) : 0;
+        let expectedFoilSheets = d.foilCards > 0 ? math.floor((d.foilCards + 6) / 7) : 0;
         return signedIn()
           && notBanned()
           && exists(shopPath())
           && d.keys().hasOnly([
-            'uid', 'username', 'items', 'totalCards', 'sheets', 'pricePerSheet',
+            'uid', 'username', 'items', 'totalCards', 'regularCards', 'foilCards',
+            'sheets', 'regularSheets', 'foilSheets', 'pricePerSheet', 'foilFeePerSheet',
             'totalPrice', 'note', 'status', 'materialsDeducted', 'materialsRestocked',
             'adminNote', 'createdAt'
           ])
@@ -1006,18 +1023,32 @@ service cloud.firestore {
           && d.items is list
           && d.items.size() > 0
           && d.items.size() <= 100
+          && d.regularCards is int
+          && d.regularCards >= 0
+          && d.foilCards is int
+          && d.foilCards >= 0
           && d.totalCards is int
+          && d.totalCards == d.regularCards + d.foilCards
           && d.totalCards >= 1
-          && d.totalCards <= 900
+          && d.totalCards <= 700
+          && d.regularSheets is int
+          && d.regularSheets == expectedRegSheets
+          && d.foilSheets is int
+          && d.foilSheets == expectedFoilSheets
           && d.sheets is int
-          && d.sheets == math.floor((d.totalCards + 8) / 9)
+          && d.sheets == d.regularSheets + d.foilSheets
           && d.sheets >= 1
           && (!('ordersClosed' in shopBefore) || shopBefore.ordersClosed != true)
           && shopBefore.paper >= d.sheets
-          && shopBefore.pouches >= d.sheets
+          && shopBefore.pouches >= d.regularSheets
+          && prevFoil >= d.foilSheets
+          && prevBacks >= d.foilSheets
           && shopAfter.paper == shopBefore.paper - d.sheets
-          && shopAfter.pouches == shopBefore.pouches - d.sheets
+          && shopAfter.pouches == shopBefore.pouches - d.regularSheets
+          && shopAfter.foilSheets == prevFoil - d.foilSheets
+          && shopAfter.foilBacks == prevBacks - d.foilSheets
           && d.pricePerSheet == shopBefore.pricePerSheet
+          && d.foilFeePerSheet == expectedFoilFee
           && d.totalPrice is number
           && d.totalPrice >= 0
           && d.note is string
