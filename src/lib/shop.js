@@ -385,8 +385,8 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
     };
   });
 
-  if (cleanItems.length > 100) {
-    throw new Error('Orders can have at most 100 unique card lines. Please split into two orders.');
+  if (cleanItems.length > 150) {
+    throw new Error('Orders can have at most 150 unique card lines. Please split into two orders.');
   }
 
   const prelim = calculateOrderBreakdown(cleanItems);
