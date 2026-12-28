@@ -1013,13 +1013,16 @@ service cloud.firestore {
           && notBanned()
           && exists(shopPath())
           && d.keys().hasOnly([
-            'uid', 'username', 'items', 'totalCards', 'regularCards', 'foilCards',
+            'uid', 'username', 'orderCode', 'items', 'totalCards', 'regularCards', 'foilCards',
             'sheets', 'regularSheets', 'foilSheets', 'pricePerSheet', 'foilFeePerSheet',
-            'totalPrice', 'note', 'status', 'materialsDeducted', 'materialsRestocked',
-            'adminNote', 'createdAt'
+            'totalPrice', 'note', 'status', 'paymentStatus', 'paymentMethod',
+            'materialsDeducted', 'materialsRestocked', 'adminNote', 'createdAt'
           ])
           && d.uid == request.auth.uid
           && d.username == myUsername()
+          && d.orderCode is string
+          && d.orderCode.size() >= 4
+          && d.orderCode.size() <= 20
           && d.items is list
           && d.items.size() > 0
           && d.items.size() <= 150
@@ -1054,6 +1057,8 @@ service cloud.firestore {
           && d.note is string
           && d.note.size() <= 300
           && d.status == 'pending'
+          && d.paymentStatus == 'unpaid'
+          && d.paymentMethod == ''
           && d.materialsDeducted == true
           && d.materialsRestocked == false
           && d.adminNote == ''
@@ -1064,12 +1069,15 @@ service cloud.firestore {
         return signedIn()
           && notBanned()
           && d.keys().hasOnly([
-            'uid', 'username', 'orderType', 'items', 'totalCards', 'sheets',
-            'pricePerSheet', 'totalPrice', 'note', 'status', 'materialsDeducted',
-            'catalogDeducted', 'materialsRestocked', 'adminNote', 'createdAt'
+            'uid', 'username', 'orderCode', 'orderType', 'items', 'totalCards', 'sheets',
+            'pricePerSheet', 'totalPrice', 'note', 'status', 'paymentStatus', 'paymentMethod',
+            'materialsDeducted', 'catalogDeducted', 'materialsRestocked', 'adminNote', 'createdAt'
           ])
           && d.uid == request.auth.uid
           && d.username == myUsername()
+          && d.orderCode is string
+          && d.orderCode.size() >= 4
+          && d.orderCode.size() <= 20
           && d.orderType == 'catalog'
           && d.items is list
           && d.items.size() > 0
@@ -1084,19 +1092,33 @@ service cloud.firestore {
           && d.note is string
           && d.note.size() <= 300
           && d.status == 'pending'
+          && d.paymentStatus == 'unpaid'
+          && d.paymentMethod == ''
           && d.materialsDeducted == false
           && d.catalogDeducted == true
           && d.materialsRestocked == false
           && d.adminNote == ''
           && d.createdAt == request.time;
       }
+      function validCustomerPaymentSent() {
+        return signedIn()
+          && notBanned()
+          && resource.data.uid == request.auth.uid
+          && (!('paymentStatus' in resource.data) || resource.data.paymentStatus != 'paid')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paymentStatus', 'paymentMethod', 'paymentSentAt'])
+          && request.resource.data.paymentStatus == 'sent'
+          && request.resource.data.paymentMethod in ['venmo', 'cashapp', 'paypal']
+          && request.resource.data.paymentSentAt == request.time;
+      }
       allow read: if signedIn() && (isAdmin() || resource.data.uid == request.auth.uid);
       allow create: if validOrderCreate() || validCatalogOrderCreate();
-      allow update: if isAdmin()
+      allow update: if (isAdmin()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'status', 'adminNote', 'materialsRestocked', 'updatedAt', 'updatedBy'
+          'status', 'paymentStatus', 'paymentMethod', 'adminNote', 'materialsRestocked', 'updatedAt', 'updatedBy'
         ])
-        && request.resource.data.status in ['pending', 'printing', 'ready', 'completed', 'cancelled'];
+        && request.resource.data.status in ['pending', 'printing', 'ready', 'completed', 'cancelled']
+        && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['unpaid', 'sent', 'paid']))
+        || validCustomerPaymentSent();
       allow delete: if isAdmin();
 
       // proxyOrders/{orderId}/images/{itemId} → compressed custom artwork uploaded for proxy printing.

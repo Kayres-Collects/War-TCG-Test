@@ -26,7 +26,22 @@ export const DEFAULT_SHOP_SETTINGS = {
   ink: 'high', // 'high' | 'medium' | 'low' (informational only; does not block orders)
   pricePerSheet: 3,
   foilFeePerSheet: 2,
-  ordersClosed: false
+  ordersClosed: false,
+  venmoHandle: '',
+  cashAppHandle: '',
+  paypalHandle: ''
+};
+
+export const PAYMENT_STATUS = {
+  unpaid: { label: 'Unpaid', cls: 'bg-amber-400/15 text-amber-300 ring-amber-400/35' },
+  sent: { label: 'Payment Sent', cls: 'bg-sky-500/15 text-sky-300 ring-sky-500/35' },
+  paid: { label: 'Paid', cls: 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/35' }
+};
+
+export const PAYMENT_METHOD_LABELS = {
+  venmo: 'Venmo',
+  cashapp: 'Cash App',
+  paypal: 'PayPal'
 };
 
 export const INK_LEVELS = [
@@ -46,6 +61,60 @@ export const ORDER_STATUS = {
 export const shopDocRef = () => doc(db, 'shop', 'proxy');
 export const proxyOrdersRef = () => collection(db, 'proxyOrders');
 export const shopProxiesRef = () => collection(db, 'shopProxies');
+
+function cleanHandle(raw, stripPrefixRe) {
+  return String(raw || '')
+    .trim()
+    .replace(stripPrefixRe, '')
+    .replace(/[^\w.-]/g, '')
+    .slice(0, 40);
+}
+
+export function makeOrderCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 4; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return `PRX-${out}`;
+}
+
+export function buildPaymentLinks(settings, { amount, orderCode }) {
+  const amt = Math.max(0, Number(amount) || 0).toFixed(2);
+  const code = String(orderCode || '').trim();
+  const note = code ? `War TCG Order ${code}` : 'War TCG Proxy Order';
+  const links = [];
+
+  if (settings?.venmoHandle) {
+    links.push({
+      id: 'venmo',
+      label: 'Venmo',
+      handle: `@${settings.venmoHandle}`,
+      url: `https://venmo.com/${encodeURIComponent(settings.venmoHandle)}?txn=pay&amount=${amt}&note=${encodeURIComponent(note)}`,
+      supportsNote: true,
+      hint: 'Opens Venmo with amount & order code pre-filled'
+    });
+  }
+  if (settings?.cashAppHandle) {
+    links.push({
+      id: 'cashapp',
+      label: 'Cash App',
+      handle: `$${settings.cashAppHandle}`,
+      url: `https://cash.app/$${encodeURIComponent(settings.cashAppHandle)}/${amt}`,
+      supportsNote: false,
+      hint: 'Opens Cash App with amount pre-filled · paste code in note'
+    });
+  }
+  if (settings?.paypalHandle) {
+    links.push({
+      id: 'paypal',
+      label: 'PayPal',
+      handle: `paypal.me/${settings.paypalHandle}`,
+      url: `https://www.paypal.me/${encodeURIComponent(settings.paypalHandle)}/${amt}USD`,
+      supportsNote: false,
+      hint: 'Opens PayPal with amount pre-filled · paste code in note'
+    });
+  }
+  return links;
+}
 
 export function sheetsForCards(totalCards) {
   const n = Math.max(0, Math.floor(Number(totalCards) || 0));
@@ -76,7 +145,22 @@ export function normalizeShopSettings(raw) {
   const rawFoilFee = Number(raw?.foilFeePerSheet);
   const foilFeePerSheet = Number.isFinite(rawFoilFee) && rawFoilFee >= 0 ? Number(rawFoilFee.toFixed(2)) : 2;
   const ordersClosed = Boolean(raw?.ordersClosed);
-  return { paper, pouches, foilSheets, foilBacks, ink, pricePerSheet, foilFeePerSheet, ordersClosed };
+  const venmoHandle = cleanHandle(raw?.venmoHandle, /^(?:https?:\/\/(?:www\.)?venmo\.com\/(?:u\/)?|@+)/i);
+  const cashAppHandle = cleanHandle(raw?.cashAppHandle, /^(?:https?:\/\/(?:www\.)?cash\.app\/\$?|\$+)/i);
+  const paypalHandle = cleanHandle(raw?.paypalHandle, /^(?:https?:\/\/(?:www\.)?paypal\.me\/|@+)/i);
+  return {
+    paper,
+    pouches,
+    foilSheets,
+    foilBacks,
+    ink,
+    pricePerSheet,
+    foilFeePerSheet,
+    ordersClosed,
+    venmoHandle,
+    cashAppHandle,
+    paypalHandle
+  };
 }
 
 // Compute separate regular (pouch) vs foil sheet counts and pricing (7 cards per sheet).
@@ -396,8 +480,9 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
   if (prelim.sheets <= 0) throw new Error('Add at least one card to your order.');
 
   const orderRef = doc(proxyOrdersRef());
+  const orderCode = makeOrderCode();
 
-  // 1. Atomically check live stock, deduct paper, pouches (regular), & foilSheets (foil), and write the order doc.
+  // 1. Atomically check live stock, deduct paper, pouches (regular), & foilSheets/foilBacks (foil), and write the order doc.
   const summary = await runTransaction(db, async (tx) => {
     const shopSnap = await tx.get(shopDocRef());
     const settings = normalizeShopSettings(shopSnap.exists() ? shopSnap.data() : DEFAULT_SHOP_SETTINGS);
@@ -438,6 +523,7 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
     tx.set(orderRef, {
       uid,
       username: String(username || 'Player').slice(0, 40),
+      orderCode,
       items: cleanItems,
       totalCards: calc.totalCards,
       regularCards: calc.regularCards,
@@ -450,6 +536,8 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
       totalPrice: calc.totalPrice,
       note: String(note || '').trim().slice(0, 300),
       status: 'pending',
+      paymentStatus: 'unpaid',
+      paymentMethod: '',
       materialsDeducted: true,
       materialsRestocked: false,
       adminNote: '',
@@ -458,12 +546,14 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
 
     return {
       orderId: orderRef.id,
+      orderCode,
       sheets: calc.sheets,
       regularSheets: calc.regularSheets,
       foilSheets: calc.foilSheets,
       totalCards: calc.totalCards,
       foilCards: calc.foilCards,
-      totalPrice: calc.totalPrice
+      totalPrice: calc.totalPrice,
+      paymentStatus: 'unpaid'
     };
   });
 
@@ -486,6 +576,15 @@ export async function submitProxyOrder({ uid, username, items, note = '' }) {
   return summary;
 }
 
+export async function markOrderPaymentSent(orderId, method) {
+  const cleanMethod = ['venmo', 'cashapp', 'paypal'].includes(method) ? method : 'venmo';
+  await updateDoc(doc(db, 'proxyOrders', orderId), {
+    paymentStatus: 'sent',
+    paymentMethod: cleanMethod,
+    paymentSentAt: serverTimestamp()
+  });
+}
+
 export async function adminSaveShopSettings({
   paper,
   pouches,
@@ -495,6 +594,9 @@ export async function adminSaveShopSettings({
   pricePerSheet,
   foilFeePerSheet = 2,
   ordersClosed = false,
+  venmoHandle = '',
+  cashAppHandle = '',
+  paypalHandle = '',
   adminUid
 }) {
   const clean = normalizeShopSettings({
@@ -505,7 +607,10 @@ export async function adminSaveShopSettings({
     ink,
     pricePerSheet,
     foilFeePerSheet,
-    ordersClosed
+    ordersClosed,
+    venmoHandle,
+    cashAppHandle,
+    paypalHandle
   });
   const batch = writeBatch(db);
   batch.set(
@@ -531,12 +636,16 @@ export async function adminSaveShopSettings({
 export async function adminUpdateProxyOrder({
   order,
   status,
+  paymentStatus,
   adminNote,
   restock = false,
   notifyCustomer = false,
   adminUid
 }) {
   const cleanNote = String(adminNote || '').trim().slice(0, 300);
+  const nextPaymentStatus = ['unpaid', 'sent', 'paid'].includes(paymentStatus)
+    ? paymentStatus
+    : order.paymentStatus || 'unpaid';
   const isCatalog = order.orderType === 'catalog' || Boolean(order.catalogDeducted);
   const shouldRestockSheets = !isCatalog && restock && order.materialsDeducted && !order.materialsRestocked && (order.sheets || 0) > 0;
   const shouldRestockCatalog = isCatalog && restock && order.catalogDeducted && !order.materialsRestocked && (order.items?.length || 0) > 0;
@@ -563,6 +672,7 @@ export async function adminUpdateProxyOrder({
 
     tx.update(orderRef, {
       status,
+      paymentStatus: nextPaymentStatus,
       adminNote: cleanNote,
       materialsRestocked: order.materialsRestocked || shouldRestock,
       updatedAt: serverTimestamp(),
@@ -610,14 +720,15 @@ export async function adminUpdateProxyOrder({
       createdAt: serverTimestamp()
     });
   }
+  const payLabel = PAYMENT_STATUS[nextPaymentStatus]?.label ?? nextPaymentStatus;
   batch.set(doc(collection(db, 'adminLogs')), {
     adminUid: adminUid || '',
     action: 'proxy_order',
     targetUid: order.uid || null,
     targetName: order.username || 'Player',
     detail: isCatalog
-      ? `Shop proxy order (${order.totalCards} cards) → ${ORDER_STATUS[status]?.label ?? status}${shouldRestock ? ' + restocked' : ''}`
-      : `Proxy order (${order.totalCards} cards, ${order.sheets} sh${order.foilSheets ? ` · ${order.foilSheets} foil` : ''}) → ${ORDER_STATUS[status]?.label ?? status}${shouldRestock ? ' + restocked' : ''}`,
+      ? `Shop proxy order (${order.totalCards} cards) → ${ORDER_STATUS[status]?.label ?? status} · ${payLabel}${shouldRestock ? ' + restocked' : ''}`
+      : `Proxy order (${order.totalCards} cards, ${order.sheets} sh${order.foilSheets ? ` · ${order.foilSheets} foil` : ''}) → ${ORDER_STATUS[status]?.label ?? status} · ${payLabel}${shouldRestock ? ' + restocked' : ''}`,
     at: serverTimestamp()
   });
   await batch.commit();
@@ -630,6 +741,7 @@ export async function submitCatalogProxyOrder({ uid, username, items, note = '' 
   if (items.length > 50) throw new Error('Orders can have at most 50 different custom proxies at a time.');
 
   const orderRef = doc(proxyOrdersRef());
+  const orderCode = makeOrderCode();
 
   return runTransaction(db, async (tx) => {
     const snaps = [];
@@ -687,6 +799,7 @@ export async function submitCatalogProxyOrder({ uid, username, items, note = '' 
     tx.set(orderRef, {
       uid,
       username: String(username || 'Player').slice(0, 40),
+      orderCode,
       orderType: 'catalog',
       items: cleanItems,
       totalCards,
@@ -695,6 +808,8 @@ export async function submitCatalogProxyOrder({ uid, username, items, note = '' 
       totalPrice,
       note: String(note || '').trim().slice(0, 300),
       status: 'pending',
+      paymentStatus: 'unpaid',
+      paymentMethod: '',
       materialsDeducted: false,
       catalogDeducted: true,
       materialsRestocked: false,
@@ -702,7 +817,15 @@ export async function submitCatalogProxyOrder({ uid, username, items, note = '' 
       createdAt: serverTimestamp()
     });
 
-    return { orderId: orderRef.id, orderType: 'catalog', sheets: 0, totalCards, totalPrice };
+    return {
+      orderId: orderRef.id,
+      orderCode,
+      orderType: 'catalog',
+      sheets: 0,
+      totalCards,
+      totalPrice,
+      paymentStatus: 'unpaid'
+    };
   });
 }
 

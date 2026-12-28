@@ -2,15 +2,20 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Check,
   CheckCircle2,
   ClipboardList,
   ClipboardPaste,
+  Copy,
+  CreditCard,
+  ExternalLink,
   FileText,
   ImagePlus,
   Layers,
   Loader2,
   Minus,
   Plus,
+  QrCode as QrIcon,
   Search,
   Sparkles,
   Store,
@@ -18,6 +23,7 @@ import {
   X
 } from 'lucide-react';
 import CardImage from '../components/CardImage';
+import QrCode from '../components/QrCode';
 import { ErrorNote, PrimaryButton } from '../components/auth/fields';
 import { ItemThumb, QtyStepper } from '../components/inventory/parts';
 import { useAuth } from '../auth/context';
@@ -30,11 +36,15 @@ import {
   CARDS_PER_SHEET,
   DEFAULT_SHOP_SETTINGS,
   ORDER_STATUS,
+  PAYMENT_METHOD_LABELS,
+  PAYMENT_STATUS,
   availableFoilSheetsFrom,
   availableSheetsFrom,
+  buildPaymentLinks,
   calculateOrderBreakdown,
   compressProxyImage,
   formatMoney,
+  markOrderPaymentSent,
   parseProxyList,
   sheetsForCards,
   submitCatalogProxyOrder,
@@ -46,6 +56,186 @@ import {
 
 function makeItemId() {
   return `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+const PAY_BTN_STYLE = {
+  venmo: 'bg-[#008CFF] hover:bg-[#007BE0] text-white ring-sky-300/35',
+  cashapp: 'bg-[#00D632] hover:bg-[#00BE2C] text-ink-950 ring-emerald-300/40',
+  paypal: 'bg-[#0070BA] hover:bg-[#005EA6] text-white ring-indigo-300/35'
+};
+
+function OrderPaymentPanel({ orderId, orderCode, amount, paymentStatus = 'unpaid', paymentMethod = '', shop, compact = false, onMarkedSent }) {
+  const links = useMemo(() => buildPaymentLinks(shop, { amount, orderCode }), [shop, amount, orderCode]);
+  const [selectedMethod, setSelectedMethod] = useState(paymentMethod || links[0]?.id || 'venmo');
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [qrMethodId, setQrMethodId] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  if (paymentStatus === 'paid') {
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-2xl bg-emerald-500/15 px-3.5 py-2.5 text-xs font-bold text-emerald-200 ring-1 ring-emerald-500/35">
+        <span className="inline-flex items-center gap-1.5">
+          <CheckCircle2 className="h-4 w-4 text-emerald-300" />
+          Payment verified{paymentMethod ? ` (${PAYMENT_METHOD_LABELS[paymentMethod] || paymentMethod})` : ''}
+        </span>
+        {orderCode && <span className="font-mono text-[11px] font-black text-emerald-300">{orderCode}</span>}
+      </div>
+    );
+  }
+
+  const activeMethod = links.some((l) => l.id === selectedMethod) ? selectedMethod : links[0]?.id || 'venmo';
+  const qrLink = qrMethodId ? links.find((l) => l.id === qrMethodId) : null;
+
+  const copyCode = async () => {
+    if (!orderCode) return;
+    try {
+      await navigator.clipboard?.writeText?.(orderCode);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const confirmPaid = async () => {
+    if (!orderId || busy) return;
+    setBusy(true);
+    setErr('');
+    try {
+      await markOrderPaymentSent(orderId, activeMethod);
+      onMarkedSent?.(activeMethod);
+    } catch (e) {
+      setErr(e?.message || 'Could not update payment status.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={`space-y-3 rounded-2xl bg-ink-900/95 text-left ring-1 ring-amber-400/30 ${compact ? 'p-3' : 'p-4'}`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <CreditCard className="h-4 w-4 text-amber-300" />
+          <span className="text-xs font-black uppercase tracking-wider text-amber-200">
+            {paymentStatus === 'sent' ? 'Payment Sent · Awaiting Verification' : `Pay ${formatMoney(amount)} to Confirm`}
+          </span>
+        </div>
+        {orderCode && (
+          <button
+            type="button"
+            onClick={copyCode}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-ink-800 px-2.5 py-1 font-mono text-xs font-black tracking-wider text-white ring-1 ring-white/15 hover:bg-ink-700 active:scale-95"
+          >
+            {orderCode}
+            {copiedCode ? <Check className="h-3.5 w-3.5 text-emerald-300" /> : <Copy className="h-3.5 w-3.5 text-zinc-400" />}
+          </button>
+        )}
+      </div>
+
+      <p className="text-[11px] leading-relaxed text-zinc-400">
+        {paymentStatus === 'sent' ? (
+          <>
+            Marked as paid via <b className="text-white">{PAYMENT_METHOD_LABELS[paymentMethod] || paymentMethod || 'payment app'}</b>.
+            Once we match <b className="font-mono text-white">{orderCode}</b> and <b className="text-emerald-300">{formatMoney(amount)}</b> in our transaction history, printing begins!
+          </>
+        ) : (
+          <>
+            Send <b className="text-emerald-300">{formatMoney(amount)}</b> using one of the apps below and include{' '}
+            <b className="font-mono text-white">{orderCode}</b> in the payment note so we can verify &amp; start printing.
+          </>
+        )}
+      </p>
+
+      {links.length === 0 ? (
+        <p className="rounded-xl bg-ink-850 px-3 py-2 text-[11px] text-zinc-400 ring-1 ring-white/10">
+          Payment handles haven’t been configured by the shop yet. Check back or message the shop with order code{' '}
+          <span className="font-mono font-bold text-white">{orderCode}</span>.
+        </p>
+      ) : (
+        <>
+          <div className="grid gap-2 sm:grid-cols-3">
+            {links.map((link) => (
+              <div key={link.id} className="flex items-stretch gap-1">
+                <a
+                  href={link.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={() => setSelectedMethod(link.id)}
+                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-black ring-1 transition active:scale-95 ${
+                    PAY_BTN_STYLE[link.id] || 'bg-white text-ink-950 ring-white/20'
+                  }`}
+                >
+                  <span>{link.label}</span>
+                  <ExternalLink className="h-3.5 w-3.5 opacity-80" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setQrMethodId((cur) => (cur === link.id ? null : link.id))}
+                  title={`Show ${link.label} QR code`}
+                  aria-label={`Show ${link.label} QR code`}
+                  className={`grid w-9 shrink-0 place-items-center rounded-xl ring-1 transition ${
+                    qrMethodId === link.id
+                      ? 'bg-white text-ink-950 ring-white'
+                      : 'bg-ink-800 text-zinc-300 ring-white/10 hover:text-white'
+                  }`}
+                >
+                  <QrIcon className="h-4 w-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          {qrLink && (
+            <div className="space-y-2 rounded-2xl bg-ink-950/90 p-3 text-center ring-1 ring-white/10 animate-fade-in">
+              <QrCode value={qrLink.url} label={`${qrLink.label} QR code`} className="w-36" />
+              <p className="text-[11px] font-bold text-zinc-300">
+                Scan with your phone to open {qrLink.label} ({qrLink.handle})
+              </p>
+              <p className="text-[10px] text-zinc-500">{qrLink.hint}</p>
+            </div>
+          )}
+
+          {paymentStatus !== 'sent' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/5 pt-2.5">
+              {links.length > 1 ? (
+                <div className="flex items-center gap-1">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Paid via:</span>
+                  {links.map((l) => (
+                    <button
+                      key={l.id}
+                      type="button"
+                      onClick={() => setSelectedMethod(l.id)}
+                      className={`rounded-lg px-2 py-1 text-[10px] font-black ring-1 transition ${
+                        activeMethod === l.id
+                          ? 'bg-white text-ink-950 ring-white'
+                          : 'bg-ink-800 text-zinc-400 ring-white/10 hover:text-zinc-200'
+                      }`}
+                    >
+                      {l.label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span className="text-[11px] text-zinc-500">Already sent your payment?</span>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={confirmPaid}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-black text-ink-950 shadow-md transition hover:brightness-105 active:scale-95 disabled:opacity-50"
+              >
+                <Check className="h-3.5 w-3.5 stroke-[3]" />
+                {busy ? 'Saving…' : `I’ve Paid (${PAYMENT_METHOD_LABELS[activeMethod] || activeMethod})`}
+              </button>
+            </div>
+          )}
+        </>
+      )}
+
+      {err && <p className="text-xs font-bold text-blood-300">{err}</p>}
+    </div>
+  );
 }
 
 // Structured as a dedicated multi-section storefront so future shop categories
@@ -422,7 +612,7 @@ export default function ShopScreen({ onBack }) {
               <div>
                 <h2 className="text-xl lg:text-2xl font-black tracking-tight text-white">War TCG Shop</h2>
                 <p className="text-xs text-zinc-400">
-                  Custom proxies · {formatMoney(shop.pricePerSheet)}/sheet ({CARDS_PER_SHEET} cards) · Foil +{formatMoney(shop.foilFeePerSheet)}/foil sheet · No payment upfront
+                  Custom proxies · {formatMoney(shop.pricePerSheet)}/sheet ({CARDS_PER_SHEET} cards) · Foil +{formatMoney(shop.foilFeePerSheet)}/foil sheet · Pay via Venmo, Cash App, or PayPal
                 </p>
               </div>
             </div>
@@ -479,15 +669,15 @@ export default function ShopScreen({ onBack }) {
 
       {/* ---- ORDER PLACED CONFIRMATION ---- */}
       {placedOrder ? (
-        <section className="mx-auto max-w-lg space-y-4 rounded-3xl bg-ink-850 p-7 text-center ring-1 ring-emerald-500/30 animate-rise">
+        <section className="mx-auto max-w-xl space-y-4 rounded-3xl bg-ink-850 p-6 sm:p-7 text-center ring-1 ring-emerald-500/30 animate-rise">
           <CheckCircle2 className="mx-auto h-14 w-14 text-emerald-400" />
           <div>
-            <h3 className="text-xl font-black text-white">Proxy order sent!</h3>
+            <h3 className="text-xl font-black text-white">Proxy order placed!</h3>
             <p className="mt-1.5 text-sm text-zinc-300">
               {placedOrder.orderType === 'catalog' ? (
                 <>
                   {placedOrder.totalCards} custom {placedOrder.totalCards === 1 ? 'proxy' : 'proxies'} ·{' '}
-                  <span className="font-black text-emerald-300">{formatMoney(placedOrder.totalPrice)}</span> due on pickup
+                  <span className="font-black text-emerald-300">{formatMoney(placedOrder.totalPrice)}</span>
                 </>
               ) : (
                 <>
@@ -496,15 +686,28 @@ export default function ShopScreen({ onBack }) {
                   {placedOrder.foilSheets > 0
                     ? ` (${placedOrder.foilSheets} foil)`
                     : ''}{' '}
-                  · <span className="font-black text-emerald-300">{formatMoney(placedOrder.totalPrice)}</span> due on pickup
+                  · <span className="font-black text-emerald-300">{formatMoney(placedOrder.totalPrice)}</span>
                 </>
               )}
             </p>
-            <p className="mt-2 text-xs text-zinc-500">
-              Your order is now in the shop queue. Check My Orders or your Notifications bell for status updates.
-            </p>
           </div>
-          <div className="grid grid-cols-2 gap-2.5 pt-2">
+
+          <OrderPaymentPanel
+            orderId={placedOrder.orderId}
+            orderCode={placedOrder.orderCode}
+            amount={placedOrder.totalPrice}
+            paymentStatus={placedOrder.paymentStatus || 'unpaid'}
+            paymentMethod={placedOrder.paymentMethod || ''}
+            shop={shop}
+            onMarkedSent={(method) =>
+              setPlacedOrder((cur) => (cur ? { ...cur, paymentStatus: 'sent', paymentMethod: method } : cur))
+            }
+          />
+
+          <p className="text-xs text-zinc-500">
+            You can also view your order code or payment links anytime under My Orders.
+          </p>
+          <div className="grid grid-cols-2 gap-2.5 pt-1">
             <button
               type="button"
               onClick={() => {
@@ -725,7 +928,9 @@ export default function ShopScreen({ onBack }) {
                     </span>
                     <span className="text-lg font-black text-white tabular-nums">{formatMoney(catalogTotalPrice)}</span>
                   </div>
-                  <p className="text-[11px] text-zinc-500">Pay on pickup · no payment required upfront.</p>
+                  <p className="text-[11px] text-zinc-500">
+                    Pay upfront via Venmo, Cash App, or PayPal right after placing your order.
+                  </p>
                 </div>
 
                 {catalogHasIssue && (
@@ -1462,7 +1667,7 @@ export default function ShopScreen({ onBack }) {
                       </p>
                     )}
                     <p className="text-[11px] text-zinc-500">
-                      Foil cards print on separate {CARDS_PER_SHEET}-card foil sheets (+{formatMoney(shop.foilFeePerSheet)}/sheet). Pay on pickup.
+                      Foil cards print on separate {CARDS_PER_SHEET}-card foil sheets (+{formatMoney(shop.foilFeePerSheet)}/sheet). Pay upfront via Venmo, Cash App, or PayPal after placing your order.
                     </p>
                   </div>
 
@@ -1530,7 +1735,10 @@ export default function ShopScreen({ onBack }) {
             <ul className="grid gap-3 md:grid-cols-2">
               {myOrders.map((o) => {
                 const badge = ORDER_STATUS[o.status] ?? ORDER_STATUS.pending;
+                const payStatus = o.paymentStatus || 'unpaid';
+                const payBadge = PAYMENT_STATUS[payStatus] ?? PAYMENT_STATUS.unpaid;
                 const isCatalogOrder = o.orderType === 'catalog' || Boolean(o.catalogDeducted);
+                const showPaymentPanel = o.status !== 'cancelled' && (Boolean(o.orderCode) || payStatus === 'paid');
                 return (
                   <li key={o.id} className="space-y-2.5 rounded-3xl bg-ink-850 p-4 ring-1 ring-white/10">
                     <div className="flex items-start justify-between gap-2">
@@ -1539,6 +1747,17 @@ export default function ShopScreen({ onBack }) {
                           <span className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase tracking-wider ring-1 ${badge.cls}`}>
                             {badge.label}
                           </span>
+                          {o.status !== 'cancelled' && (o.orderCode || o.paymentStatus) && (
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase tracking-wider ring-1 ${payBadge.cls}`}>
+                              {payBadge.label}
+                              {o.paymentMethod ? ` · ${PAYMENT_METHOD_LABELS[o.paymentMethod] || o.paymentMethod}` : ''}
+                            </span>
+                          )}
+                          {o.orderCode && (
+                            <span className="rounded-full bg-ink-900 px-2 py-0.5 font-mono text-[10px] font-black text-zinc-200 ring-1 ring-white/10">
+                              {o.orderCode}
+                            </span>
+                          )}
                           {isCatalogOrder && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-violet-500/20 px-2 py-0.5 text-[10px] font-black text-violet-200 ring-1 ring-violet-400/35">
                               <Sparkles className="h-2.5 w-2.5" /> Shop Proxy
@@ -1568,6 +1787,18 @@ export default function ShopScreen({ onBack }) {
                         {formatMoney(o.totalPrice)}
                       </span>
                     </div>
+
+                    {showPaymentPanel && (
+                      <OrderPaymentPanel
+                        orderId={o.id}
+                        orderCode={o.orderCode}
+                        amount={o.totalPrice}
+                        paymentStatus={payStatus}
+                        paymentMethod={o.paymentMethod || ''}
+                        shop={shop}
+                        compact
+                      />
+                    )}
 
                     <ul className="max-h-56 space-y-1 overflow-y-auto overscroll-contain border-t border-white/5 pt-2.5 text-xs text-zinc-300">
                       {(o.items ?? []).map((it) => {

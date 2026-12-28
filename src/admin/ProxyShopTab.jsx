@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  CreditCard,
   Download,
   Droplets,
   FileText,
@@ -29,6 +30,8 @@ import {
   CARDS_PER_SHEET,
   INK_LEVELS,
   ORDER_STATUS,
+  PAYMENT_METHOD_LABELS,
+  PAYMENT_STATUS,
   adminCreateShopProxy,
   adminDeleteProxyOrder,
   adminDeleteShopProxy,
@@ -112,6 +115,7 @@ function ProxyOrderCard({ order, index, shopProxyMap, adminUid, onSelectUid }) {
   const [images, setImages] = useState(null);
 
   const [status, setStatus] = useState(order.status || 'pending');
+  const [paymentStatus, setPaymentStatus] = useState(order.paymentStatus || 'unpaid');
   const [adminNote, setAdminNote] = useState(order.adminNote || '');
   const [restock, setRestock] = useState(false);
   const [notify, setNotify] = useState(false);
@@ -125,10 +129,16 @@ function ProxyOrderCard({ order, index, shopProxyMap, adminUid, onSelectUid }) {
   const hasTxtList = useMemo(() => orderHasTxtList(order), [order]);
   const loadingImgs = expanded && hasCustom && images === null;
   const badge = ORDER_STATUS[order.status] ?? ORDER_STATUS.pending;
+  const payBadge = PAYMENT_STATUS[order.paymentStatus || 'unpaid'] ?? PAYMENT_STATUS.unpaid;
+  const payMethodLabel = order.paymentMethod ? PAYMENT_METHOD_LABELS[order.paymentMethod] || order.paymentMethod : '';
   const canRestock = isCatalog
     ? Boolean(order.catalogDeducted && !order.materialsRestocked && (order.items?.length || 0) > 0)
     : Boolean(order.materialsDeducted && !order.materialsRestocked && (order.sheets || 0) > 0);
-  const dirty = status !== (order.status || 'pending') || adminNote.trim() !== (order.adminNote || '') || restock;
+  const dirty =
+    status !== (order.status || 'pending') ||
+    paymentStatus !== (order.paymentStatus || 'unpaid') ||
+    adminNote.trim() !== (order.adminNote || '') ||
+    restock;
 
   const downloadOrderTxt = () => {
     const safeName = (order.username || 'player').replace(/[^\w-]+/g, '_').toLowerCase();
@@ -163,6 +173,7 @@ function ProxyOrderCard({ order, index, shopProxyMap, adminUid, onSelectUid }) {
       await adminUpdateProxyOrder({
         order,
         status,
+        paymentStatus,
         adminNote,
         restock,
         notifyCustomer: notify,
@@ -186,6 +197,16 @@ function ProxyOrderCard({ order, index, shopProxyMap, adminUid, onSelectUid }) {
             <span className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase tracking-wider ring-1 ${badge.cls}`}>
               {badge.label}
             </span>
+            <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-black uppercase tracking-wider ring-1 ${payBadge.cls}`}>
+              <CreditCard className="h-2.5 w-2.5" />
+              {payBadge.label}
+              {payMethodLabel ? ` · ${payMethodLabel}` : ''}
+            </span>
+            {order.orderCode && (
+              <span className="rounded-full bg-ink-900 px-2 py-0.5 font-mono text-[10px] font-black tracking-wider text-white ring-1 ring-white/15">
+                {order.orderCode}
+              </span>
+            )}
             <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-black text-emerald-300 ring-1 ring-emerald-500/30 tabular-nums">
               {formatMoney(order.totalPrice)}
             </span>
@@ -401,25 +422,43 @@ function ProxyOrderCard({ order, index, shopProxyMap, adminUid, onSelectUid }) {
         </div>
       )}
 
-      {/* Order Status & Admin Actions */}
+      {/* Order & Payment Status + Admin Actions */}
       <div className="space-y-2.5 border-t border-white/5 pt-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {Object.entries(ORDER_STATUS).map(([id, meta]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => {
-                setStatus(id);
-                if (id === 'cancelled' && canRestock) setRestock(true);
-                else if (id !== 'cancelled') setRestock(false);
-              }}
-              className={`rounded-xl px-2.5 py-1 text-[11px] font-black ring-1 transition ${
-                status === id ? meta.cls : 'bg-ink-900 text-zinc-500 ring-white/10 hover:text-zinc-300'
-              }`}
-            >
-              {meta.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {Object.entries(ORDER_STATUS).map(([id, meta]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  setStatus(id);
+                  if (id === 'cancelled' && canRestock) setRestock(true);
+                  else if (id !== 'cancelled') setRestock(false);
+                }}
+                className={`rounded-xl px-2.5 py-1 text-[11px] font-black ring-1 transition ${
+                  status === id ? meta.cls : 'bg-ink-900 text-zinc-500 ring-white/10 hover:text-zinc-300'
+                }`}
+              >
+                {meta.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[10px] font-black uppercase tracking-wider text-zinc-500">Payment:</span>
+            {Object.entries(PAYMENT_STATUS).map(([id, meta]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setPaymentStatus(id)}
+                className={`rounded-xl px-2.5 py-1 text-[11px] font-black ring-1 transition ${
+                  paymentStatus === id ? meta.cls : 'bg-ink-900 text-zinc-500 ring-white/10 hover:text-zinc-300'
+                }`}
+              >
+                {meta.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <input
@@ -959,6 +998,9 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
   const priceStr = draft?.priceStr ?? String(shop.pricePerSheet);
   const foilFeeStr = draft?.foilFeeStr ?? String(shop.foilFeePerSheet ?? 2);
   const ordersClosed = draft?.ordersClosed ?? Boolean(shop.ordersClosed);
+  const venmoHandle = draft?.venmoHandle ?? shop.venmoHandle ?? '';
+  const cashAppHandle = draft?.cashAppHandle ?? shop.cashAppHandle ?? '';
+  const paypalHandle = draft?.paypalHandle ?? shop.paypalHandle ?? '';
 
   const patchDraft = (patch) =>
     setDraft((prev) => ({
@@ -970,6 +1012,9 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
       priceStr: prev?.priceStr ?? String(shop.pricePerSheet),
       foilFeeStr: prev?.foilFeeStr ?? String(shop.foilFeePerSheet ?? 2),
       ordersClosed: prev?.ordersClosed ?? Boolean(shop.ordersClosed),
+      venmoHandle: prev?.venmoHandle ?? shop.venmoHandle ?? '',
+      cashAppHandle: prev?.cashAppHandle ?? shop.cashAppHandle ?? '',
+      paypalHandle: prev?.paypalHandle ?? shop.paypalHandle ?? '',
       ...patch
     }));
 
@@ -981,6 +1026,9 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
   const setPriceStr = (v) => patchDraft({ priceStr: v });
   const setFoilFeeStr = (v) => patchDraft({ foilFeeStr: v });
   const setOrdersClosed = (v) => patchDraft({ ordersClosed: Boolean(v) });
+  const setVenmoHandle = (v) => patchDraft({ venmoHandle: v });
+  const setCashAppHandle = (v) => patchDraft({ cashAppHandle: v });
+  const setPaypalHandle = (v) => patchDraft({ paypalHandle: v });
 
   const parsedPrice = Math.max(0, Number.isFinite(parseFloat(priceStr)) ? parseFloat(priceStr) : 0);
   const parsedFoilFee = Math.max(0, Number.isFinite(parseFloat(foilFeeStr)) ? parseFloat(foilFeeStr) : 0);
@@ -992,6 +1040,9 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
     foilBacks !== (shop.foilBacks ?? 0) ||
     ink !== shop.ink ||
     ordersClosed !== Boolean(shop.ordersClosed) ||
+    venmoHandle.trim() !== (shop.venmoHandle ?? '') ||
+    cashAppHandle.trim() !== (shop.cashAppHandle ?? '') ||
+    paypalHandle.trim() !== (shop.paypalHandle ?? '') ||
     Number(parsedPrice.toFixed(2)) !== shop.pricePerSheet ||
     Number(parsedFoilFee.toFixed(2)) !== (shop.foilFeePerSheet ?? 2);
 
@@ -1011,6 +1062,9 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
         pricePerSheet: parsedPrice,
         foilFeePerSheet: parsedFoilFee,
         ordersClosed,
+        venmoHandle,
+        cashAppHandle,
+        paypalHandle,
         adminUid
       });
       setDraft(null);
@@ -1200,6 +1254,66 @@ export default function ProxyShopTab({ shop, orders, index, adminUid, onSelectUi
                 className="w-full rounded-xl bg-ink-800 py-2 pl-9 pr-4 text-base font-black tabular-nums text-white ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-amber-400/70"
               />
             </div>
+          </div>
+        </div>
+
+        {/* Upfront Payment Handles (Venmo / Cash App / PayPal) */}
+        <div className="space-y-2.5 rounded-2xl bg-ink-900/90 p-3.5 ring-1 ring-white/10">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-sm font-black text-white">
+              <CreditCard className="h-4 w-4 text-sky-400" /> Payment Handles (Upfront Pay)
+            </span>
+            <span className="text-[11px] text-zinc-500">Leave any blank to hide that payment option</span>
+          </div>
+          <div className="grid gap-2.5 md:grid-cols-3">
+            <label className="space-y-1">
+              <span className="block text-[10px] font-black uppercase tracking-wider text-sky-300">Venmo Username</span>
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-black text-zinc-400">
+                  @
+                </span>
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={venmoHandle}
+                  onChange={(e) => setVenmoHandle(e.target.value)}
+                  placeholder="YourVenmo"
+                  className="w-full rounded-xl bg-ink-800 py-2 pl-7 pr-3 text-xs font-bold text-white ring-1 ring-white/10 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-sky-400/70"
+                />
+              </div>
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[10px] font-black uppercase tracking-wider text-emerald-300">Cash App $Cashtag</span>
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-black text-zinc-400">
+                  $
+                </span>
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={cashAppHandle}
+                  onChange={(e) => setCashAppHandle(e.target.value)}
+                  placeholder="YourCashtag"
+                  className="w-full rounded-xl bg-ink-800 py-2 pl-7 pr-3 text-xs font-bold text-white ring-1 ring-white/10 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-emerald-400/70"
+                />
+              </div>
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[10px] font-black uppercase tracking-wider text-indigo-300">PayPal.me Handle</span>
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-zinc-400">
+                  paypal.me/
+                </span>
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={paypalHandle}
+                  onChange={(e) => setPaypalHandle(e.target.value)}
+                  placeholder="YourName"
+                  className="w-full rounded-xl bg-ink-800 py-2 pl-[4.75rem] pr-3 text-xs font-bold text-white ring-1 ring-white/10 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-indigo-400/70"
+                />
+              </div>
+            </label>
           </div>
         </div>
 
